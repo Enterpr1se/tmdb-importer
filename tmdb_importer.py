@@ -951,7 +951,7 @@ def extractor_worker(extract_queue, upload_queue, excel_lock, tmdb_extractor, ap
         log.info("[Extractor] 初始化完成，將從共享緩存讀取任務資料。")
 
         while not utils._PROGRAM_INTERRUPTED:
-            utils.wait_if_paused(log, 'Extractor')
+            utils.wait_if_paused(log, 'Extractor', (utils.PAUSE_FLAG, utils.EXTRACT_PAUSE_FLAG))
             try:
                 task = extract_queue.get(timeout=1)
             except queue.Empty:

@@ -48,11 +48,13 @@ _PROGRAM_INTERRUPTED = False
 PAUSE_FLAG = os.path.join('data', '.pause')
 # 「暫停上傳」：只有 bulk uploader 停（做完手上項目後不取新任務），extractor 照樣提取，結果留在上傳佇列。
 UPLOAD_PAUSE_FLAG = os.path.join('data', '.pause_upload')
+# 【2026-11-15】「暫停提取」：只有 extractor 停（做完手上項目後不取新任務），uploader 照樣清上傳佇列。
+EXTRACT_PAUSE_FLAG = os.path.join('data', '.pause_extract')
 
 
 def clear_pause_flag():
     """程式啟動時呼叫：上次暫停中結束留下的旗標不應影響今次運行。"""
-    for flag in (PAUSE_FLAG, UPLOAD_PAUSE_FLAG):
+    for flag in (PAUSE_FLAG, UPLOAD_PAUSE_FLAG, EXTRACT_PAUSE_FLAG):
         try:
             os.remove(flag)
         except OSError:

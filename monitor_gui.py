@@ -10,10 +10,14 @@ TMDB-parallel 監控面板（唯讀）
   唯一例外：在「AI 被拒用詞」分頁按刪除／選用時，會寫入 ai_s2t_cache.db 的 rejected / accepted 表。
 - 「▶ 啟動」在隱藏主控台執行 start.py：畫面輸出寫入 data/monitor_console.log（顯示於「主控台」分頁），
   啟動提問按面板設定經 stdin 自動回答，其餘提問可在面板輸入；「■ 停止」向該主控台送出 Ctrl+C。
-  面板自己只寫 monitor_settings.json、data/monitor_console.log 及暫停旗標 data/.pause、data/.pause_upload。
+  面板自己只寫 monitor_settings.json、data/monitor_console.log 及暫停旗標 data/.pause、data/.pause_upload、data/.pause_extract。
 - 「暫停」建立 data/.pause：主程式做完手上項目後不開始新項目；「繼續」刪除旗標。
 - 「暫停上傳」建立 data/.pause_upload：uploader 喺下一個頁面步驟即時停低（2026-11-14 起，包括限流等待中），extractor 繼續提取，
   提取結果留喺上傳佇列；「繼續上傳」刪除旗標，uploader 由佇列繼續上傳。
+- 「暫停提取」建立 data/.pause_extract（2026-11-15）：extractor 做完手上項目後不開始新項目，uploader 繼續清上傳佇列；
+  「繼續提取」刪除旗標。
+- 【2026-11-16】三個掣連動：「暫停」同時建立三個旗標（提取 + 上傳一齊停）；提取、上傳都暫停緊時「暫停」顯示「繼續」，
+  撳「繼續」全部刪除；只撳「繼續提取」或「繼續上傳」→ 刪該旗標同 .pause，「暫停」變返未暫停，另一邊保持暫停。
 - Windows 上以 FILE_SHARE_DELETE 方式開檔：主程式啟動時清除 log、log 輪替、
   Excel 以暫存檔取代 (os.replace) 時都不會因本面板而失敗。
 - 讀取 log 只追加新內容（每秒一次），首次只讀最後約 1MB，數十 MB 的 log 亦不會拖慢。
@@ -988,6 +992,10 @@ class MonitorApp:
         self.upload_pause_btn = ttk.Button(run, text='⏸ 暫停上傳', command=self.toggle_upload_pause,
                                            state='disabled')
         self.upload_pause_btn.pack(side='left', padx=(0, 6))
+        self.extract_pause_path = os.path.join(self.base, 'data', '.pause_extract')   # 與 utils.EXTRACT_PAUSE_FLAG 相同
+        self.extract_pause_btn = ttk.Button(run, text='⏸ 暫停提取', command=self.toggle_extract_pause,
+                                            state='disabled')
+        self.extract_pause_btn.pack(side='left', padx=(0, 6))
         ttk.Button(run, text='在命令視窗啟動', command=lambda: self.start_program(in_cmd=True)).pack(side='left')
         ttk.Label(run, text='（選項會自動代答 start.py 啟動提問；single 模式每次輸入 TMDB URL 時套用最新覆蓋選項）',
                   foreground='#6b7280', font=self.small_font).pack(side='left', padx=12)
@@ -1690,10 +1698,13 @@ class MonitorApp:
         if procs:
             p = procs[0]
             up = int(time.time() - p['create_time'])
-            if os.path.exists(self.pause_path):
+            up_paused, ex_paused = self._upload_paused(), self._extract_paused()
+            if up_paused and ex_paused:
                 val.configure(text='已暫停', foreground='#b45309')
-            elif os.path.exists(self.upload_pause_path):
+            elif up_paused:
                 val.configure(text='上傳已暫停', foreground='#b45309')
+            elif ex_paused:
+                val.configure(text='提取已暫停', foreground='#b45309')
             else:
                 val.configure(text='運行中', foreground='#047857')
             sub.configure(text=f"PID {p['pid']} · 已運行 {up // 3600}:{up // 60 % 60:02d}"
@@ -1778,10 +1789,13 @@ class MonitorApp:
     def _update_start_button(self, procs):
         running = bool(procs) or self._child_alive()
         self.pause_btn.configure(state='normal' if running else 'disabled',
-                                 text='▶ 繼續' if running and os.path.exists(self.pause_path) else '⏸ 暫停')
+                                 text='▶ 繼續' if running and self._all_paused() else '⏸ 暫停')
         self.upload_pause_btn.configure(
             state='normal' if running else 'disabled',
-            text='▶ 繼續上傳' if running and os.path.exists(self.upload_pause_path) else '⏸ 暫停上傳')
+            text='▶ 繼續上傳' if running and self._upload_paused() else '⏸ 暫停上傳')
+        self.extract_pause_btn.configure(
+            state='normal' if running else 'disabled',
+            text='▶ 繼續提取' if running and self._extract_paused() else '⏸ 暫停提取')
         if running:
             self.start_btn.configure(state='disabled', text='● 運行中')
             self.stop_btn.configure(state='normal',
@@ -1865,32 +1879,76 @@ class MonitorApp:
                    else '已啟動 start.py（輸出見「主控台」分頁）。', 20)
         self.collector.force_excel.set()   # 盡快更新程式狀態
 
+    # 【2026-11-16】三個暫停掣連動：「暫停」= 提取 + 上傳一齊暫停（建立三個旗標）；
+    # 提取、上傳都暫停緊就當「已暫停」；任何一邊繼續，「暫停」就變返未暫停（刪 .pause，另一邊保持暫停）。
+    def _upload_paused(self):
+        return os.path.exists(self.pause_path) or os.path.exists(self.upload_pause_path)
+
+    def _extract_paused(self):
+        return os.path.exists(self.pause_path) or os.path.exists(self.extract_pause_path)
+
+    def _all_paused(self):
+        return self._upload_paused() and self._extract_paused()
+
+    @staticmethod
+    def _touch(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, 'w').close()
+
+    @staticmethod
+    def _remove(path):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+    def _resume_one(self, own_path, other_path):
+        """繼續其中一邊：刪自己旗標同 .pause；.pause 原本存在時，另一邊改用自己嘅旗標保持暫停。"""
+        if os.path.exists(self.pause_path):
+            self._touch(other_path)
+            self._remove(self.pause_path)
+        self._remove(own_path)
+
     def toggle_pause(self):
         try:
-            if os.path.exists(self.pause_path):
-                os.remove(self.pause_path)
-                self.flash('已繼續。')
+            if self._all_paused():
+                for path in (self.pause_path, self.upload_pause_path, self.extract_pause_path):
+                    self._remove(path)
+                self.flash('已繼續（提取及上傳）。')
             else:
-                os.makedirs(os.path.dirname(self.pause_path), exist_ok=True)
-                open(self.pause_path, 'w').close()
-                self.flash('已暫停：進行中的項目會完成，之後不會開始新項目。按「繼續」恢復。', 20)
+                for path in (self.upload_pause_path, self.extract_pause_path, self.pause_path):
+                    self._touch(path)
+                self.flash('已暫停提取及上傳：提取中的項目會完成，之後不會開始新項目；上傳會喺下一個頁面步驟停低。'
+                           '按「繼續」全部恢復，或者只按「繼續提取」/「繼續上傳」。', 20)
         except OSError as e:
             self.flash(f'暫停／繼續失敗: {e}', 20)
         self._update_start_button(self.proc_info.get('procs'))
 
     def toggle_upload_pause(self):
         try:
-            if os.path.exists(self.upload_pause_path):
-                os.remove(self.upload_pause_path)
+            if self._upload_paused():
+                self._resume_one(self.upload_pause_path, self.extract_pause_path)
                 self.flash('已繼續上傳：uploader 會由上傳佇列繼續。')
             else:
-                os.makedirs(os.path.dirname(self.upload_pause_path), exist_ok=True)
-                open(self.upload_pause_path, 'w').close()
+                self._touch(self.upload_pause_path)
                 self.flash('已暫停上傳：uploader 會喺下一個頁面步驟停低（包括限流等待中），繼續後由停低位置接住做；'
                            'extractor 繼續提取（只限 bulk 模式）。'
                            '按「繼續上傳」恢復。', 20)
         except OSError as e:
             self.flash(f'暫停／繼續上傳失敗: {e}', 20)
+        self._update_start_button(self.proc_info.get('procs'))
+
+    def toggle_extract_pause(self):
+        try:
+            if self._extract_paused():
+                self._resume_one(self.extract_pause_path, self.upload_pause_path)
+                self.flash('已繼續提取。')
+            else:
+                self._touch(self.extract_pause_path)
+                self.flash('已暫停提取：提取中的項目會完成並放入上傳佇列，之後不會開始新項目；'
+                           'uploader 繼續上傳（只限 bulk 模式）。按「繼續提取」恢復。', 20)
+        except OSError as e:
+            self.flash(f'暫停／繼續提取失敗: {e}', 20)
         self._update_start_button(self.proc_info.get('procs'))
 
     def stop_program(self, confirm=True):
