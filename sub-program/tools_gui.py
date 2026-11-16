@@ -37,6 +37,11 @@ TOOLS = [
          'TMDB 首頁、排行榜、指定用家嘅貢獻、JAVHD、MissAV 名單 → 演員作品 → 有中文嘅網址。'
          'MissAV 名單要先用下面「MissAV 書籤小程式」下載。', False),
     ]),
+    ('譯名表（寫入 data/tw_hk_name.xlsx，唔會改 TMDB）', [
+        ('movie_name_scan.py', '電影片名 → Movie name',
+         '掃描 TMDB 所有電影，將有 zh-HK 片名嘅電影嘅 zh-TW / zh-CN 片名（繁體化後同 HK 唔同先加）'
+         '以《》加入 Movie name 頁；已有嘅唔重覆加，會先備份。第一次全掃要好多個鐘，可隨時 Ctrl+C 停、下次續掃。', False),
+    ]),
     ('viu.tv / viu.com（會直接修改 TMDB）', [
         ('viutv_show_creator.py', 'viu.tv 節目建立 / 加集數',
          '由 viu.tv、viu.com 或 Netflix 節目頁，喺 TMDB 建立新節目、加新一季或者新集數。', True),

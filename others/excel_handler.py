@@ -1401,11 +1401,19 @@ def _load_and_cache_sheet(mapping_file, sheet_name):
     try:
         logging.info(f"正在讀取並緩存 '{mapping_file}' 的 '{sheet_name}' sheet...")
         df = pd.read_excel(mapping_file, sheet_name=sheet_name, engine='openpyxl')
-        df.dropna(subset=['TW Name', 'HK Name'], inplace=True)
-        df['TW Name'] = df['TW Name'].astype(str).str.strip()
-        df['HK Name'] = df['HK Name'].astype(str).str.strip()
-        
-        sheet_dict = dict(zip(df['TW Name'], df['HK Name']))
+        # 【2026-11-16】可選「CN Name」欄（Movie name 頁 B 欄）：TW Name、CN Name 都換成 HK Name。
+        # 冇 CN Name 欄嘅頁照舊；按行次序處理，同一個名出現幾次用最後一行（同以前一樣）。
+        key_cols = [c for c in ('TW Name', 'CN Name') if c in df.columns]
+        df = df.dropna(subset=['HK Name']).dropna(subset=key_cols, how='all')
+        sheet_dict = {}
+        for row in df[key_cols + ['HK Name']].itertuples(index=False, name=None):
+            hk_name = str(row[-1]).strip()
+            for key in row[:-1]:
+                if pd.isna(key):
+                    continue
+                key = str(key).strip()
+                if key:
+                    sheet_dict[key] = hk_name
         sorted_keys = sorted(sheet_dict.keys(), key=len, reverse=True)
         sorted_sheet_dict = {k: sheet_dict[k] for k in sorted_keys}
         
@@ -1475,9 +1483,9 @@ def replace_tw_hk_names(
             ws_default.append(["擎天柱", "柯博文"])
             ws_default.append(["# 這是一般情況下使用的詞語替換", "#"])
             ws_movie = wb.create_sheet("Movie name")
-            ws_movie.append(["TW Name", "HK Name"])
-            ws_movie.append(["侏羅紀公園", "侏羅紀公園"])
-            ws_movie.append(["# 這是僅在處理描述/簡介時，優先於Default的電影名稱替換", "#"])
+            ws_movie.append(["TW Name", "CN Name", "HK Name"])
+            ws_movie.append(["侏羅紀公園", None, "侏羅紀公園"])
+            ws_movie.append(["# 這是僅在處理描述/簡介時，優先於Default的電影名稱替換", None, "#"])
             ws_gundam = wb.create_sheet("Gundam")
             ws_gundam.append(["TW Name", "HK Name", "Keyword"])
             ws_gundam.append(["鋼彈", "高達", "Gundam"])

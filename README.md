@@ -101,6 +101,7 @@
 | 演員名搜尋 | 貼上演員名列表，搵演員同佢哋有中文嘅作品 |
 | 維基百科列表 | 由維基百科頁面（例如劇集列表）抽出標題，再搜尋 TMDB |
 | TMDB 貢獻 / JAVHD / MissAV | 由 TMDB 首頁、排行榜、用家貢獻或者名單搵演員，再搵有中文嘅作品 |
+| 電影片名 → Movie name | 掃描 TMDB 所有電影，將 zh-TW / zh-CN 片名（繁體化後同 zh-HK 唔同先加）以《》加入 `tw_hk_name.xlsx` 嘅 Movie name 頁（一部電影一行：TW Name / CN Name / HK Name）；已有嘅唔重覆加，寫入前備份。第一次全掃要好多個鐘，可以 Ctrl+C 停，下次續掃 |
 | viu.tv 節目建立 / 批量更新 / 劇照上載 | 喺 TMDB 建立 viu.tv 節目、加集數、上載劇照（**會直接修改 TMDB**） |
 
 - 搵網址嘅工具**唔會改** `bulk_videos.xlsx`，結果寫入 `sub-program/<工具>_urls.txt`；已經喺 Excel 任何工作表嘅網址會自動略過。
