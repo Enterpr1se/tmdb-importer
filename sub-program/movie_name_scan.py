@@ -324,6 +324,28 @@ def scan(con, token, include_adult):
 
 
 # ---------------------------------------------------------------- 產生譯名
+def strip_outer_brackets(text):
+    """片名本身已經由一對《》包住（例如「《X》」）就拎走，之後先加返《》，避免變成《《X》》。
+    只拎走成個片名外面嗰一對：「《A》與《B》」、「X《Y》」唔郁。"""
+    def outer_pair(t):
+        # 第一個《要同最後一個》配對（「《A》與《B》」第一個《喺中間已經關咗）
+        if len(t) < 2 or t[0] != '《' or t[-1] != '》':
+            return False
+        depth = 0
+        for i, ch in enumerate(t):
+            if ch == '《':
+                depth += 1
+            elif ch == '》':
+                depth -= 1
+                if depth == 0:
+                    return i == len(t) - 1
+        return False
+
+    while outer_pair(text):
+        text = text[1:-1].strip()
+    return text
+
+
 def build_rows(con):
     """由掃描記錄產生 [(《TW》或 None, 《CN》或 None, 《HK》)]，一部電影一行。
     轉換後同 HK 一樣嘅格留空；CN 同 TW 一樣都留空；兩格都空就唔要。"""
@@ -337,7 +359,7 @@ def build_rows(con):
         if convert:
             text = normalize_to_hk(text)
         text = add_spaces_between_en_zh_num(text, is_long_text=False)
-        return re.sub(r'\s+', ' ', text).strip()
+        return strip_outer_brackets(re.sub(r'\s+', ' ', text).strip())
 
     out, seen = [], set()
     rows = con.execute('SELECT tw, cn, hk FROM movies WHERE hk IS NOT NULL AND (tw IS NOT NULL OR cn IS NOT NULL)'
