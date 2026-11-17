@@ -13,6 +13,8 @@ import time
 import random
 import re
 import os
+import json
+import threading
 import openpyxl # 【新增】導入 openpyxl 以便安全地檢查 sheet
 import pandas as pd # 【新增】導入 pandas 以便讀取 sheet
 import traceback # 【新增】導入 traceback 以便在日誌中顯示更詳細的錯誤
@@ -840,8 +842,10 @@ def convert_cjk_quotes(text):
     return _SQUOTE_RE.sub(_rep('『', '』'), text)
 
 
-def normalize_text(text, field_type=None, protect_names=None):
+def normalize_text(text, field_type=None, protect_names=None, use_ai=True):
     """
+    use_ai=False（2026-11-16）：唔做 AI 校對，只用 OpenCC + 字典。uploader 上傳前同 TMDB 比較時用，
+      比較結果唔會上傳，用 AI 只係嘥用量。
     protect_names（只用於 bio）：呢個人自己嘅名，{原文寫法: 輸出寫法} 或寫法清單（輸出 = 原文）。
       例如 {'于成龙': '于成龍'}：簡介入面成個名唔經 OpenCC 轉換，直接寫成最終人名，
       所以「于成龙出现在位于湾仔」→「于成龍出現在位於灣仔」（名以外嘅「于」照常轉換）。
@@ -897,11 +901,12 @@ def normalize_text(text, field_type=None, protect_names=None):
         if opencc_converters.get('s2hk'):
             processed_text = opencc_converters['s2hk'].convert(processed_text)
         # 步驟 4b: 包含多義字 (data/tw_hk_name.xlsx「AI Convert」頁) 的句子交 AI 校對 (設定見 ai_config.json)
-        try:
-            from others import ai_s2t
-            processed_text = ai_s2t.refine(pre_s2t_text, processed_text)
-        except Exception as e:
-            logging.warning(f"[AI簡轉繁] 校對失敗，保留 OpenCC 結果: {e}")
+        if use_ai:
+            try:
+                from others import ai_s2t
+                processed_text = ai_s2t.refine(pre_s2t_text, processed_text)
+            except Exception as e:
+                logging.warning(f"[AI簡轉繁] 校對失敗，保留 OpenCC 結果: {e}")
     else:
         logging.debug("文字已為繁體，跳過 s2t/s2hk 轉換。")
 
@@ -1812,6 +1817,39 @@ def _limit_wait(seconds):
             return True
         time.sleep(max(0.001, min(1, seconds - (time.time() - start))))
     return False
+
+
+# 【2026-11-17】上傳儲存間隔（用家要求，減慢上傳避免 TMDB 限流）。監控面板寫 data/upload_delay.json {"min": 5, "max": 10}，
+# 每次儲存前重讀（運行中改即時生效）；冇檔 / 讀唔到 = 0（同以前一樣）。只用喺 TMDB 網頁上傳，API 部份唔受影響。
+UPLOAD_DELAY_FILE = os.path.join('data', 'upload_delay.json')
+_last_save_time = 0.0
+_last_save_lock = threading.Lock()
+
+
+def _upload_delay_range():
+    try:
+        with open(UPLOAD_DELAY_FILE, encoding='utf-8') as f:
+            d = json.load(f)
+        lo, hi = max(0.0, float(d.get('min', 0))), max(0.0, float(d.get('max', 0)))
+        return (lo, hi) if lo <= hi else (hi, lo)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0.0, 0.0
+
+
+def wait_before_save(label='儲存'):
+    """TMDB 網頁每次儲存（Submit / grid Update / 上傳劇照）前叫：確保同上一次儲存相隔最少隨機 min–max 秒。
+    載入頁面、填表已經用咗嘅時間會計入，唔會無謂多等。等待中撳停止即刻停；撳暫停會等到繼續，之後直接儲存。"""
+    global _last_save_time
+    lo, hi = _upload_delay_range()
+    if hi > 0:
+        target = random.uniform(lo, hi)
+        with _last_save_lock:
+            remaining = target - (time.time() - _last_save_time)
+        if remaining > 0.05:
+            logging.info(f"[上傳間隔] {label}前等 {remaining:.1f} 秒（設定 {lo:g}–{hi:g} 秒）。")
+            _limit_wait(remaining)
+    with _last_save_lock:
+        _last_save_time = time.time()
 
 
 def check_wait_and_try_again(driver, current_url=None, video_url=None):

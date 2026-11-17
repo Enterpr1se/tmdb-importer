@@ -1171,17 +1171,18 @@ def compare_and_filter_excel_with_tmdb_api(details_file, tmdb_url, api_key, over
             pass
         return str(val).strip()
 
+    # 【2026-11-16】比較用嘅轉換唔用 AI（結果唔會上傳；TMDB 冇 zh-HK 時 API 回傳 zh-CN 簡體會觸發 AI，嘥用量）
     def _nt(raw):
         s = _s(raw)
-        return normalize_text(s, field_type='title') if s else ''
+        return normalize_text(s, field_type='title', use_ai=False) if s else ''
 
     def _nn(raw):
         s = _s(raw)
-        return normalize_text(s, field_type='name') if s else ''
+        return normalize_text(s, field_type='name', use_ai=False) if s else ''
 
     def _nb(raw):
         s = _s(raw)
-        return normalize_text(s, field_type='bio') if s else ''
+        return normalize_text(s, field_type='bio', use_ai=False) if s else ''
 
     def _match(excel_raw, tmdb_raw, norm_fn, field_overwrite='ask'):
         """
@@ -1262,6 +1263,36 @@ def compare_and_filter_excel_with_tmdb_api(details_file, tmdb_url, api_key, over
                 person_cache_cn[pid] = _fetch(f"/person/{pid}", 'zh-CN')
             return person_cache_cn[pid]
 
+        def _prefetch_people():
+            """【2026-11-16】People 頁演員好多時（例如 200+），先同時讀晒 TMDB 資料（8 條線），比較時直接用快取。
+            只係將逐個讀改為並行讀，比較結果不變；轉換（OpenCC）仍然喺呢條執行緒逐個做。"""
+            df = sheets.get('People')
+            if df is None or df.empty or 'Person URL' not in df.columns:
+                return
+            pids = []
+            for url in df['Person URL']:
+                url = _s(url)
+                if '/person/' not in url:
+                    continue
+                try:
+                    pid = extract_person_id(url)
+                except Exception:
+                    continue
+                if pid and pid not in person_cache and pid not in pids:
+                    pids.append(pid)
+            if len(pids) < 2:
+                return
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _both(pid):
+                return pid, _fetch_fb(f"/person/{pid}"), _fetch(f"/person/{pid}", 'zh-CN')
+            t0 = time.time()
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                for pid, data, data_cn in ex.map(_both, pids):
+                    person_cache[pid] = data
+                    person_cache_cn[pid] = data_cn
+            log.info(f"[Uploader] API 比較: 已並行讀取 {len(pids)} 個演員資料（{time.time() - t0:.1f} 秒）。")
+
         def _person_row_same(row):
             person_url = _s(row.get('Person URL'))
             if not person_url or '/person/' not in person_url:
@@ -1310,6 +1341,7 @@ def compare_and_filter_excel_with_tmdb_api(details_file, tmdb_url, api_key, over
                         _rt_match(row.get('Runtime'), tmdb_rt))
 
             filter_sheet('Movies', movie_row_same)
+            _prefetch_people()
             filter_sheet('People', _person_row_same)
 
         elif '/tv/' in tmdb_url:
@@ -1381,6 +1413,7 @@ def compare_and_filter_excel_with_tmdb_api(details_file, tmdb_url, api_key, over
 
             filter_sheet('Episodes', episode_row_same)
 
+            _prefetch_people()
             filter_sheet('People', _person_row_same)
 
         if modified:
@@ -1536,11 +1569,12 @@ def uploader_worker(upload_queue, excel_lock, configs, overwrite_titles, overwri
                 actually_logged_in = '/u/' in new_driver.current_url
                 if not actually_logged_in:
                     tmdb_username, tmdb_password = get_tmdb_credentials(configs)
-                    if tmdb_username and tmdb_password:
-                        login(new_driver, tmdb_username, tmdb_password)
-                        log.info("[Uploader] 已完成 TMDB 登入。")
-                    else:
-                        log.warning("[Uploader] 未找到 TMDB 憑證，無法自動登入。")
+                    if not (tmdb_username and tmdb_password):
+                        raise RuntimeError("未找到 TMDB 憑證（configs.json tmdb_username / tmdb_password），無法自動登入")
+                    # 【2026-11-17】登入失敗唔再當成功：raise → 關瀏覽器、用 3 次重試再試；全部失敗就唔上傳
+                    if not login(new_driver, tmdb_username, tmdb_password):
+                        raise RuntimeError("TMDB 登入失敗")
+                    log.info("[Uploader] 已完成 TMDB 登入。")
                 else:
                     log.info("[Uploader] Uploader 瀏覽器已確認登入狀態 (URL 檢查)。")
                 
@@ -2334,10 +2368,22 @@ def main(mode='single', overwrite_titles='ask', overwrite_descriptions='ask', cl
             if not is_tmdb_logged_in(driver_session):
                 creds = get_tmdb_credentials(configs)
                 if creds[0] and creds[1]:
-                    login(driver_session, *creds)
-                    log.info("[Single] 已完成 TMDB 登入。")
+                    logged_in = login(driver_session, *creds)   # 【2026-11-17】登入失敗唔再當成功
+                    if logged_in:
+                        log.info("[Single] 已完成 TMDB 登入。")
+                    else:
+                        log.error("[Single] TMDB 登入失敗，今次唔上傳。")
                 else:
-                    log.warning("[Single] 未找到 TMDB 憑證，無法自動登入。")
+                    logged_in = False
+                    log.error("[Single] 未找到 TMDB 憑證，無法自動登入，今次唔上傳。")
+                if not logged_in:
+                    # 關閉未登入嘅瀏覽器，下次上傳會重新開、重新登入（否則下次會當已準備好）
+                    try:
+                        cleanup_browser(driver_session)
+                    except Exception:
+                        pass
+                    driver_session = None
+                    return False
             return True
 
         def do_single_upload(final_tmdb_url, output_excel, is_movie):

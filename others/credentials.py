@@ -96,7 +96,11 @@ def login(driver, username, password):
         driver.get(login_url) # 使用修正後的變數
         logging.info("導航到登入頁面。")
         time.sleep(2) # 等待頁面載入
-        
+        if '/u/' in driver.current_url:   # 已登入會跳去用戶頁
+            _tmdb_confirmed_login_status_session = True
+            logging.info("TMDB 已經登入。")
+            return True
+
         # 接受 cookies (如果存在)
         try:
             accept_button = WebDriverWait(driver, 5).until(
@@ -108,37 +112,62 @@ def login(driver, username, password):
         except Exception:
             logging.info("無需接受 Cookie 或 Cookie 按鈕未找到/已接受。")
         
-        # 填寫登入信息
-        username_field = WebDriverWait(driver, 10).until(EC.presence_of_element_located((By.NAME, "username")))
-        password_field = driver.find_element(By.NAME, "password")
-        
-        username_field.send_keys(username)
-        password_field.send_keys(password)
+        # 【2026-11-17】填寫登入信息：頁面可能有隱藏咗嘅同名欄位（曾出現 element not interactable），
+        # 揀睇得見嗰個；輸入前捲到欄位、click 一下，最多等 15 秒。
+        username_field = _visible_field(driver, "username")
+        password_field = _visible_field(driver, "password")
+        _type_into(driver, username_field, username)
+        _type_into(driver, password_field, password)
         logging.info("已填寫用戶名和密碼。")
         password_field.send_keys(Keys.RETURN) # 提交表單
         logging.info("提交登入信息。")
-        
-        # 等待登入完成後的跳轉或頁面變化
-        # is_tmdb_logged_in 會被調用來確認，並且它會更新 _tmdb_confirmed_login_status_session
-        # 增加一個短暫等待確保頁面有足夠時間反應
-        time.sleep(5) 
 
-        if is_tmdb_logged_in(driver): # 這裡會使用到快取機制（如果是第二次調用）或更新快取
+        # 等待登入完成後的跳轉（網址有 /u/ = 已登入），最多 15 秒
+        try:
+            WebDriverWait(driver, 15).until(lambda d: '/u/' in d.current_url)
+        except Exception:
+            pass
+        # 【2026-11-17】直接睇網址確認，唔用快取（快取可能係其他瀏覽器設定）
+        if '/u/' in driver.current_url:
+            _tmdb_confirmed_login_status_session = True
             logging.info("成功登入到 TMDB。")
-            # _tmdb_confirmed_login_status_session 已在 is_tmdb_logged_in 中設定
-        else:
-            logging.error("登入失敗，請檢查用戶名和密碼或頁面狀態。")
-            # 如果登入失敗，之前的 _tmdb_confirmed_login_status_session 應該是 False 或保持 False
-            _tmdb_confirmed_login_status_session = False # 明確設置為 False
+            return True
+        _tmdb_confirmed_login_status_session = False
+        logging.error(f"TMDB 登入失敗：提交後未見已登入（當前網址: {driver.current_url}）。請檢查 configs.json 帳號密碼或登入頁。")
+        return False
 
     except Exception as e:
-        logging.error(f"登入過程中出錯: {e}")
+        logging.error(f"TMDB 登入失敗（登入過程中出錯）: {str(e).splitlines()[0] if str(e) else type(e).__name__}")
         _tmdb_confirmed_login_status_session = False # 登入異常，狀態視為未登入
-        # 原有的 login_failsafe 邏輯可以保留，但它也應該考慮更新全域狀態
-        # 為簡化，此處未包含 login_failsafe 的修改，但應注意其對狀態的影響
-        current_page_source = driver.page_source # 獲取當前頁面源碼用於調試
-        if "Wait and try again" in current_page_source: # 檢查特定錯誤訊息
-            logging.warning("TMDB 登入頁面提示 'Wait and try again'。")
+        try:
+            if "Wait and try again" in driver.page_source: # 檢查特定錯誤訊息
+                logging.warning("TMDB 登入頁面提示 'Wait and try again'。")
+        except Exception:
+            pass
+        return False
+
+
+def _visible_field(driver, name, timeout=15):
+    """回傳第一個睇得見、可輸入嘅 name=<name> 欄位；超時 raise TimeoutException。"""
+    def _find(d):
+        for el in d.find_elements(By.NAME, name):
+            try:
+                if el.is_displayed() and el.is_enabled():
+                    return el
+            except Exception:
+                continue
+        return False
+    return WebDriverWait(driver, timeout).until(_find)
+
+
+def _type_into(driver, el, text):
+    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
+    try:
+        el.click()
+    except Exception:
+        pass
+    el.clear()
+    el.send_keys(text)
 
 def login_failsafe(driver, current_url, username, password):
     try:

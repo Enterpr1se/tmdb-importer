@@ -519,6 +519,7 @@ def check_and_fill_form(driver, title_field_id, overview_field_id, excel_path, s
 
         if update_made:
             logging.info("檢測到至少一個欄位已更新，準備提交表單...")
+            utils.wait_before_save('提交表單')
             submit_button = WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.ID, "submit")))
             driver.execute_script("arguments[0].scrollIntoView(true);", submit_button)
             submit_button.click()
@@ -944,6 +945,7 @@ def check_and_add_person_translation(driver, person_url_with_lang, person_name_e
         
         if update_made_person:
             logging.info("檢測到人員資料已更新，準備提交表單...")
+            utils.wait_before_save('提交演員資料')
             submit_button = WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.ID, "submit")))
             driver.execute_script("arguments[0].scrollIntoView(true);", submit_button)
             submit_button.click()
@@ -1450,6 +1452,7 @@ def _fill_and_submit_tmdb_form(
                 pass
 
         if any_written:
+            utils.wait_before_save('提交表單')
             submit = WebDriverWait(driver, 10).until(
                 EC.element_to_be_clickable((By.ID, 'submit'))
             )
@@ -1641,6 +1644,7 @@ def _edit_episode_via_grid(driver, ep_num: int, updates: dict, language: str = '
                 logging.warning(f"第 {ep_num} 集: runtime 欄位填寫失敗 (值: {updates['runtime']})")
 
         # Click the Update/Save button
+        utils.wait_before_save(f'第 {ep_num} 集更新')
         driver.execute_script("arguments[0].click();", update_btn)
         time.sleep(1.5)
         logging.info(f"S?E{ep_num}: grid 已更新 {list(updates.keys())}。")
@@ -2025,6 +2029,7 @@ def _upload_episode_backdrop_from_url(driver, tmdb_id: str, season: int, ep_num:
                 )
             )
             abs_path = os.path.abspath(image_path)
+            utils.wait_before_save('上傳劇照')
             try:
                 file_input.send_keys(abs_path)
             except Exception:

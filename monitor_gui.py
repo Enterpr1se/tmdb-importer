@@ -10,7 +10,8 @@ TMDB-parallel 監控面板（唯讀）
   唯一例外：在「AI 被拒用詞」分頁按刪除／選用時，會寫入 ai_s2t_cache.db 的 rejected / accepted 表。
 - 「▶ 啟動」在隱藏主控台執行 start.py：畫面輸出寫入 data/monitor_console.log（顯示於「主控台」分頁），
   啟動提問按面板設定經 stdin 自動回答，其餘提問可在面板輸入；「■ 停止」向該主控台送出 Ctrl+C。
-  面板自己只寫 monitor_settings.json、data/monitor_console.log 及暫停旗標 data/.pause、data/.pause_upload、data/.pause_extract。
+  面板自己只寫 monitor_settings.json、data/monitor_console.log 及暫停旗標 data/.pause、data/.pause_upload、data/.pause_extract，
+  同埋上傳儲存間隔 data/upload_delay.json（2026-11-17）。
 - 「暫停」建立 data/.pause：主程式做完手上項目後不開始新項目；「繼續」刪除旗標。
 - 「暫停上傳」建立 data/.pause_upload：uploader 喺下一個頁面步驟即時停低（2026-11-14 起，包括限流等待中），extractor 繼續提取，
   提取結果留喺上傳佇列；「繼續上傳」刪除旗標，uploader 由佇列繼續上傳。
@@ -27,6 +28,7 @@ import codecs
 import collections
 import datetime as dt
 import io
+import json
 import os
 import queue
 import re
@@ -153,6 +155,8 @@ RE_UP_START = re.compile(r'\[Uploader\] 開始處理上傳任務 \(索引: (\d+)
 RE_INDEX = re.compile(r'索引: (\d+)')
 RE_DONE = re.compile(r'已將 Done 值更新 \(row_index=(\d+), value=(-?\d+)\)')
 RE_BATCH_OK = re.compile(r'成功批次寫入 (\d+) 個 Done 值')
+PENDING_UPLOADS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    'data', 'details_cache', 'pending_uploads.json')   # 與 others/pending_uploads.MANIFEST_FILE 相同
 RE_SHEET = re.compile(r"\[工作表\] 開始處理工作表 '(.+?)'（第 (\d+)/(\d+) 張）")
 
 
@@ -205,6 +209,7 @@ class RunState:
         self.last_ts = None
         self.events = collections.deque(maxlen=MAX_EVENTS)
         self.changed_rows = set()
+        self._keep_reapply = False  # 見到「[保留未上傳]」後，下一次「開始處理工作表」要再標等待上傳
 
     @staticmethod
     def _idle(state='閒置'):
@@ -218,6 +223,23 @@ class RunState:
 
     def _event(self, e, text):
         self.events.append(((e.ts or '')[11:], e.src, text))
+
+    @staticmethod
+    def _pending_upload_rows():
+        """data/details_cache/pending_uploads.json 入面嘅行號（只讀）。讀唔到就回傳空。"""
+        try:
+            with open(PENDING_UPLOADS_PATH, encoding='utf-8') as f:
+                data = json.load(f)
+            return sorted(int(k) for k in data if str(k).isdigit())
+        except (OSError, ValueError, AttributeError):
+            return []
+
+    def _mark_pending_uploads(self):
+        rows = self._pending_upload_rows()
+        for row in rows:
+            if row not in self.row_live:
+                self._set_live(row, '等待上傳')
+        return rows
 
     def _set_live(self, row, status):
         if status is None:
@@ -316,6 +338,14 @@ class RunState:
                 self.workers['uploader'] = self._idle()
 
         if e.src == 'importer':
+            if '[保留未上傳] 保留 ' in t:
+                # 【2026-11-16】保留上次未上傳：主程式直接放入上傳佇列，log 只寫總數 → 讀 manifest 攞行號標「等待上傳」。
+                # manifest 每上傳完一項就刪走嗰項，面板中途重開都啱；之後嘅上傳 log 照常更新狀態。
+                # 主程式之後先寫「開始處理工作表」（會清走行狀態），所以記住，轉工作表時再標一次（只限一次）。
+                rows = self._mark_pending_uploads()
+                self._keep_reapply = True
+                self._event(e, f'保留上次未上傳：{len(rows)} 個 → 等待上傳')
+                return
             m = RE_SHEET.search(t)
             if m:
                 # 轉工作表：行號由 0 重新計，之前嘅行狀態唔再適用
@@ -324,6 +354,9 @@ class RunState:
                 for row in set(self.row_live) | set(self.done_pending) | set(self.row_urls):
                     self.changed_rows.add(row)
                 self.row_live, self.done_pending, self.row_urls = {}, {}, {}
+                if self._keep_reapply:      # 保留嘅項目屬於第一張工作表
+                    self._keep_reapply = False
+                    self._mark_pending_uploads()
                 self._event(e, f'開始處理工作表 {m.group(1)}（{self.sheet_progress}）')
                 return
             for key, phase in PHASES:
@@ -996,6 +1029,7 @@ class MonitorApp:
         self.extract_pause_btn = ttk.Button(run, text='⏸ 暫停提取', command=self.toggle_extract_pause,
                                             state='disabled')
         self.extract_pause_btn.pack(side='left', padx=(0, 6))
+        self._build_upload_delay(run)
         ttk.Button(run, text='在命令視窗啟動', command=lambda: self.start_program(in_cmd=True)).pack(side='left')
         ttk.Label(run, text='（選項會自動代答 start.py 啟動提問；single 模式每次輸入 TMDB URL 時套用最新覆蓋選項）',
                   foreground='#6b7280', font=self.small_font).pack(side='left', padx=12)
@@ -1878,6 +1912,62 @@ class MonitorApp:
         self.flash('已在新命令視窗啟動 start.py，請在該視窗回答啟動問題。' if in_cmd
                    else '已啟動 start.py（輸出見「主控台」分頁）。', 20)
         self.collector.force_excel.set()   # 盡快更新程式狀態
+
+    # 【2026-11-17】上傳儲存間隔：寫 data/upload_delay.json（與 utils.UPLOAD_DELAY_FILE 相同），主程式每次儲存前重讀，即時生效。
+    def _build_upload_delay(self, parent):
+        self.upload_delay_path = os.path.join(self.base, 'data', 'upload_delay.json')
+        lo, hi = 0, 0
+        try:
+            with open(self.upload_delay_path, encoding='utf-8') as f:
+                d = json.load(f)
+            lo, hi = int(float(d.get('min', 0))), int(float(d.get('max', 0)))
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        self.delay_min = tk.StringVar(value=str(lo))
+        self.delay_max = tk.StringVar(value=str(hi))
+        box = ttk.Frame(parent)
+        box.pack(side='left', padx=(6, 12))
+        ttk.Label(box, text='儲存間隔').pack(side='left')
+        for var, pad in ((self.delay_min, (4, 2)), (self.delay_max, (2, 2))):
+            ttk.Spinbox(box, from_=0, to=600, increment=1, width=4, textvariable=var,
+                        command=self._save_upload_delay).pack(side='left', padx=pad)
+            if var is self.delay_min:
+                ttk.Label(box, text='–').pack(side='left')
+            var.trace_add('write', lambda *_: self._schedule_save_upload_delay())
+        ttk.Label(box, text='秒').pack(side='left')
+        self._delay_after = None
+
+    def _schedule_save_upload_delay(self):
+        if self._delay_after:
+            self.root.after_cancel(self._delay_after)
+        self._delay_after = self.root.after(800, self._save_upload_delay)
+
+    def _save_upload_delay(self):
+        self._delay_after = None
+        try:
+            lo, hi = float(self.delay_min.get() or 0), float(self.delay_max.get() or 0)
+        except ValueError:
+            return      # 打緊字（例如空白），等輸入完整先寫
+        lo, hi = max(0.0, lo), max(0.0, hi)
+        if lo > hi:
+            lo, hi = hi, lo
+        data = {'min': lo, 'max': hi}
+        try:
+            with open(self.upload_delay_path, encoding='utf-8') as f:
+                if json.load(f) == data:
+                    return
+        except (OSError, ValueError):
+            pass
+        try:
+            os.makedirs(os.path.dirname(self.upload_delay_path), exist_ok=True)
+            tmp = self.upload_delay_path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(data, f)
+            os.replace(tmp, self.upload_delay_path)
+            self.flash(f'儲存間隔已設為 {lo:g}–{hi:g} 秒（運行中的程式下一次儲存即生效）。'
+                       if hi > 0 else '儲存間隔已關閉（0 秒）。', 8)
+        except OSError as e:
+            self.flash(f'寫入儲存間隔失敗: {e}', 20)
 
     # 【2026-11-16】三個暫停掣連動：「暫停」= 提取 + 上傳一齊暫停（建立三個旗標）；
     # 提取、上傳都暫停緊就當「已暫停」；任何一邊繼續，「暫停」就變返未暫停（刪 .pause，另一邊保持暫停）。
