@@ -20,6 +20,7 @@ from others.credentials import get_tmdb_credentials, is_tmdb_logged_in, login, l
 from others.excel_handler import save_unavailable_video_info_to_excel, save_translation_error_to_excel
 # 【修改】導入整個 utils 模組，以便存取全局中斷標誌
 from others import utils
+from others import person_failures  # 【2026-11-23】演員頁面失敗次數上限
 from others.utils import is_valid_language, is_chinese, is_english, is_valid_zh_hk_title, is_simplified_chinese, check_wait_and_try_again, normalize_to_hk, add_spaces_between_en_zh_num, convert_runtime_to_minutes, compare_with_zh_hk
 from inputimeout import inputimeout, TimeoutOccurred
 
@@ -804,7 +805,7 @@ def check_and_add_person_translation(driver, person_url_with_lang, person_name_e
         logging.error(f"人員頁面找不到: {person_url_with_lang}")
         save_translation_error_to_excel(video_url or person_url_with_lang, person_url_with_lang, "人員頁面找不到")
         return False
-    if not pre_check(driver, person_url_with_lang, video_url):
+    if not pre_check(driver, person_url_with_lang, video_url)[0]:  # 【2026-11-23】pre_check 回傳 (is_valid, was_limited)，以前成個 tuple 永遠係 True
         return False
 
     # --- 新增翻譯點擊函數 (人員頁面版本) ---
@@ -830,7 +831,7 @@ def check_and_add_person_translation(driver, person_url_with_lang, person_name_e
         if not click_add_person_translation_and_verify():
             logging.warning("新增人員翻譯失敗，重新載入頁面並重試。")
             driver.get(person_url_with_lang) # 重新載入
-            if not pre_check(driver, person_url_with_lang, video_url): return False
+            if not pre_check(driver, person_url_with_lang, video_url)[0]: return False
             
             if not click_add_person_translation_and_verify():
                 logging.error("重試後仍無法新增人員翻譯，跳過此人員。")
@@ -1024,6 +1025,15 @@ def update_people(driver, tmdb_id, excel_path, media_type='movie', video_url=Non
                 base_person_url = base_person_url.rstrip('/') + '/edit'
             
             person_edit_url_zh_hk = f"{base_person_url}?language=zh-HK"
+
+            # 【2026-11-23】呢個演員之前已經連續失敗夠次數（例如 zh-HK 頁面有 bug）→ 跳過，唔當成套片失敗
+            if person_failures.should_skip(person_edit_url_zh_hk):
+                logging.warning(f"人員 {person_name_excel} 之前已失敗 {person_failures.failure_count(person_edit_url_zh_hk)} 次"
+                                f"（上限 {person_failures.MAX_FAILURES}），今次跳過: {base_person_url}"
+                                f"（想再試可以喺 {person_failures.FAILURES_FILE} 刪除佢）")
+                i += 1
+                continue
+
             last_processed_url = person_edit_url_zh_hk # 記錄 URL
 
             # 1. 導航
@@ -1044,6 +1054,9 @@ def update_people(driver, tmdb_id, excel_path, media_type='movie', video_url=Non
 
             if not is_valid:
                 logging.error(f"人員頁面無效，跳過: {person_tmdb_url}")
+                if not utils._PROGRAM_INTERRUPTED:
+                    _n = person_failures.record_failure(person_edit_url_zh_hk, person_name_excel, '人員頁面無效')
+                    logging.warning(f"人員 {person_name_excel} 已失敗 {_n}/{person_failures.MAX_FAILURES} 次。")
                 overall_success = False
                 i += 1
                 continue
@@ -1061,8 +1074,13 @@ def update_people(driver, tmdb_id, excel_path, media_type='movie', video_url=Non
                     continue 
                 
                 logging.error(f"人員更新確實失敗，跳過。")
+                if not utils._PROGRAM_INTERRUPTED:
+                    _n = person_failures.record_failure(person_edit_url_zh_hk, person_name_excel, '人員更新失敗')
+                    logging.warning(f"人員 {person_name_excel} 已失敗 {_n}/{person_failures.MAX_FAILURES} 次"
+                                    f"{'，之後會跳過佢' if _n >= person_failures.MAX_FAILURES else ''}。")
                 overall_success = False
             else:
+                person_failures.clear(person_edit_url_zh_hk)
                 logging.info(f"人員 {person_name_excel or '[空名稱]'} 處理完畢。")
             
             time.sleep(random.uniform(1.5, 2.5))

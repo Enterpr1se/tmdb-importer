@@ -1864,6 +1864,11 @@ def check_wait_and_try_again(driver, current_url=None, video_url=None):
     """
     retry_count = 0
     encountered_limit = False # 標記是否曾經遇到限流
+    # 【2026-11-23】真正嘅限流（見到 'Wait and try again'）照舊無限重試；
+    # 但檢查時連續出錯（例如頁面本身有 bug 開唔到）最多試 MAX_CHECK_ERRORS 次，之後交返上層當頁面失敗處理
+    MAX_CHECK_ERRORS = 5
+    error_count = 0
+    real_limit = False
 
     while True: # 實現無限重試
         # 在每次循環開始時，立即檢查是否需要中斷
@@ -1888,6 +1893,8 @@ def check_wait_and_try_again(driver, current_url=None, video_url=None):
 
             # --- 找到訊息後的處理 ---
             encountered_limit = True # 標記遇到了限流
+            real_limit = True
+            error_count = 0
 
             if _program_interrupted_callback_for_utils():
                 logging.warning("check_wait_and_try_again: 在檢測到 'Wait' 訊息後，檢測到程序中斷信號。")
@@ -1937,10 +1944,15 @@ def check_wait_and_try_again(driver, current_url=None, video_url=None):
                 logging.warning("檢查限流時視窗失效，已切換/重建視窗，繼續檢查...")
                 continue
 
+            error_count += 1
+            if error_count > MAX_CHECK_ERRORS:
+                logging.error(f"檢查限流時已連續出錯 {MAX_CHECK_ERRORS} 次，停止重試，交返上層當頁面失敗處理: {e}")
+                return real_limit
+
             # 發生異常時也採用遞增等待，視同被阻擋
             encountered_limit = True
             wait_minutes_on_exc = min(retry_count, 10)
-            logging.error(f"檢查限流時發生錯誤: {e}。視為潛在阻擋，等待 {wait_minutes_on_exc} 分鐘後重試...")
+            logging.error(f"檢查限流時發生錯誤: {e}。視為潛在阻擋，等待 {wait_minutes_on_exc} 分鐘後重試（{error_count}/{MAX_CHECK_ERRORS}）...")
             if _limit_wait(wait_minutes_on_exc * 60):   # 【2026-11-14】以前係 time.sleep，停止 / 暫停都要等完
                 retry_count = 0
 
