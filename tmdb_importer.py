@@ -553,9 +553,10 @@ def get_tmdb_extractor(configs):
     if api_key and is_valid_tmdb_api_key(api_key):
         logging.info("檢測到有效的 TMDB API 密鑰，提取時將使用 tmdb_extractor_api")
         return extract_tmdb_data_api, api_key, True # True indicates API for EXTRACTION
-    else:
-        logging.info("無有效 TMDB API 密鑰，提取時將使用 tmdb_extractor_selenium")
-        return extract_tmdb_data_selenium, None, False # False indicates Selenium for EXTRACTION
+    # 【2026-12-04】以前會轉用 tmdb_extractor_selenium，但佢嘅 main() 參數同 API 版唔同
+    # （冇 api_key / bulk_mode / row_index / file_path），每行都會 TypeError 並被標 Done=0。
+    # 改為回傳 None，由 main() 喺啟動時停止。
+    return None, None, False
 
 def extract_person_id(url):
     import re
@@ -1819,18 +1820,23 @@ def normalize_and_deduplicate_urls(file_path='data/bulk_videos.xlsx'):
                 bulk_df[_col] = _after
 
             # --- 去重步驟 ---
-            # 優先使用 'TMDB URL' 作為去重鍵。如果為空，則使用 'Video URL' (如果它是TMDB URL)。
-            # 如果兩者都不是 TMDB URL，則給予一個唯一的鍵以避免被錯誤地刪除。
+            # 【2026-12-02】去重鍵改為（來源, TMDB）一對：以前只用 TMDB 網址，
+            # 同一部劇「TMDB→TMDB（寫演員）」同「viu.com→TMDB（覆蓋劇集）」會被當重複，後面嗰行被刪。
+            # 來源 = Video URL；TMDB = TMDB URL。其中一欄空、另一欄係 TMDB 網址 → 兩邊都當係嗰個 TMDB 網址
+            # （即 Video=tmdb/1 + TMDB 空，同 Video=tmdb/1 + TMDB=tmdb/1 仍然算重複）。
+            # 兩欄都唔係 TMDB 網址，則給予唯一鍵，唔會被刪（同以前一樣）。
             bulk_df.reset_index(inplace=True) # 保留原始索引以便生成唯一鍵
             def get_dedup_key(row):
-                tmdb_url = row.get('TMDB URL', '')
-                video_url = row.get('Video URL', '')
-                if tmdb_url and 'themoviedb.org' in tmdb_url:
-                    return tmdb_url
-                if video_url and 'themoviedb.org' in video_url:
-                    return video_url
-                # 使用原始行索引創建唯一鍵，確保非TMDB行不會被錯誤刪除
-                return f"unique_row_{row['index']}"
+                tmdb_url = str(row.get('TMDB URL', '') or '').strip()
+                video_url = str(row.get('Video URL', '') or '').strip()
+                if 'themoviedb.org' not in tmdb_url and 'themoviedb.org' not in video_url:
+                    # 使用原始行索引創建唯一鍵，確保非TMDB行不會被錯誤刪除
+                    return f"unique_row_{row['index']}"
+                if not tmdb_url:
+                    tmdb_url = video_url
+                if not video_url:
+                    video_url = tmdb_url
+                return f"{video_url}\t{tmdb_url}"
 
             bulk_df['dedup_key'] = bulk_df.apply(get_dedup_key, axis=1)
 
@@ -2013,6 +2019,13 @@ def main(mode='single', overwrite_titles='ask', overwrite_descriptions='ask', cl
 
     configs = load_configs()
     tmdb_extractor, api_key, uses_api = get_tmdb_extractor(configs)
+    if tmdb_extractor is None:
+        _msg = ("TMDB API token 無效或者無法驗證（詳情見上面嘅錯誤）。"
+                "請去 TMDB → Settings → API 重新攞 API Read Access Token（v4，以 eyJ 開頭），"
+                "填入 configs.json 嘅 tmdb_api，然後再啟動。程式停止，冇處理任何項目。")
+        log.error(_msg)
+        print(f"\n[錯誤] {_msg}\n")
+        return
     # 【2026-11-14】今次啟動選項：提取結果受呢啲影響，下次啟動選項唔同就唔保留上次未上傳嘅項目
     global _RUN_OPTIONS
     _RUN_OPTIONS = {'uses_api': bool(uses_api), 'overwrite_titles': overwrite_titles, 'overwrite_descriptions': overwrite_descriptions,
