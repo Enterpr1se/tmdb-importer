@@ -275,11 +275,8 @@ def _load_season_map(url: str, tmdb_id: str | None = None) -> dict | None:
 
     # No manual config found — try to auto-build from TMDB API
     if tmdb_id:
-        try:
-            configs = load_configs()
-            api_key = configs.get('tmdb_api', '')
-        except Exception:
-            api_key = ''
+        from others.utils import tmdb_api_token
+        api_key = tmdb_api_token()   # 唔用 API 模式 → 空字串，唔自動建 season map
         return _fetch_tmdb_season_map(tmdb_id, api_key)
 
     return None

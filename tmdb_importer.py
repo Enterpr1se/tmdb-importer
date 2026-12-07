@@ -41,9 +41,11 @@ from others.clear_titles import clear_title, process_titles
 from others.analysis_excel import is_generic_title
 from others import utils # 導入整個 utils 模塊
 from others import pending_uploads  # 【2026-11-14】已提取未上傳項目記錄（下次啟動可保留）
+from others import tmdb_accounts  # 【2026-12-05】每張工作表用唔同 TMDB 帳號
 from importers.tmdb_uploader import upload_to_tmdb, upload_person_to_tmdb, extract_tv_show_id, extract_movie_id, extract_person_id
-from extractors.tmdb_extractor import main as extract_tmdb_data_selenium
 from extractors.tmdb_extractor_api import main as extract_tmdb_data_api, extract_person_details
+from extractors.tmdb_extractor_web import main as extract_tmdb_data_web, save_zh_hk_snapshot  # 【2026-12-04】唔用 API：讀編輯頁
+from importers.tmdb_uploader import edit_snapshot_path
 from extractors.netflix_extractor import extract_netflix_episodes
 from extractors.primevideo_extractor import extract_primevideo_data
 from extractors.appletv_extractor import extract_appletv_data
@@ -608,6 +610,8 @@ def extract_and_save_details(driver_param, video_url, tmdb_url, split_value,
         if utils._PROGRAM_INTERRUPTED: return False, None, False, False, True
 
         os.makedirs(os.path.dirname(output_excel_path), exist_ok=True)
+        # 【2026-12-04】清走上一次留低嘅編輯頁快照（Single 模式每次都用同一個檔名，唔清會用錯舊劇集嘅資料）
+        safe_remove_file(edit_snapshot_path(output_excel_path), interactive_prompt=False)
         check_create_excel(output_excel_path)
         
         target_tmdb_url = tmdb_url
@@ -677,6 +681,9 @@ def extract_and_save_details(driver_param, video_url, tmdb_url, split_value,
             extraction_succeeded_flag = True
             is_overall_identical_or_skipped_body = False
             media_type_for_extractor = "tv" if content_is_tv_show_from_site_extractor else "movie"
+            # 【2026-12-04】唔用 API：讀 TMDB zh-HK 編輯頁記低現有內容，上傳前預檢用（代替 API，保持「唔覆蓋」選項有效）
+            if not uses_api_for_extraction and driver_param and target_tmdb_url:
+                save_zh_hk_snapshot(driver_param, target_tmdb_url, output_excel_path)
         else:
             log.info("[Extractor] 未執行網站提取或提取失敗，將嘗試從 TMDB 提取數據。")
             current_target_url = video_url if ("themoviedb.org" in (video_url or "")) else tmdb_url
@@ -892,6 +899,16 @@ def extractor_worker(extract_queue, upload_queue, excel_lock, tmdb_extractor, ap
     log = logging.getLogger('extractor')
     driver = None  # 僅在非共享模式下使用
     use_shared = shared_driver_container is not None and shared_driver_lock is not None
+    # 【2026-12-04】每張工作表可以分開揀用唔用 API：每個任務先睇 utils.USE_TMDB_API（轉工作表時更新）。
+    # 唔用 API 嘅工作表只有 Extractor 0 做（同一個登入咗嘅瀏覽器），其餘 extractor 等候。
+    api_key_for_api = api_key
+    try:
+        my_index = int(threading.current_thread().name.rsplit('_', 1)[-1])
+    except ValueError:
+        my_index = 0
+
+    def cur_api():
+        return utils.USE_TMDB_API
 
     def get_current_driver():
         return shared_driver_container[0] if use_shared else driver
@@ -907,7 +924,7 @@ def extractor_worker(extract_queue, upload_queue, excel_lock, tmdb_extractor, ap
     def ensure_driver_valid(force=False):
         # 如果使用 API 模式且未強制要求，通常不需要瀏覽器
         # force=True 用於影片網站 URL (如 viu.com) 即使在 API 模式下也需要瀏覽器的情況
-        if uses_api and not force:
+        if cur_api() and not force:
             return True
 
         current = get_current_driver()
@@ -919,34 +936,50 @@ def extractor_worker(extract_queue, upload_queue, excel_lock, tmdb_extractor, ap
                 is_valid = True
         except Exception:
             is_valid = False
+        # 【2026-12-05】瀏覽器屬於另一個帳號（轉咗工作表）→ 閂咗，開返目前帳號嘅瀏覽器設定檔
+        wrong_account = bool(current) and is_valid and _DRIVER_ACCOUNT.get(id(current)) != tmdb_accounts.current()
+        if wrong_account:
+            log.info(f"[Extractor] 轉帳號：閂咗 {_DRIVER_ACCOUNT.get(id(current))} 嘅瀏覽器，改用 {tmdb_accounts.label()}。")
+            is_valid = False
 
         if not is_valid:
             if current:
-                log.warning("[Extractor] 檢測到瀏覽器失效，正在嘗試清理並重啟...")
+                if not wrong_account:
+                    log.warning("[Extractor] 檢測到瀏覽器失效，正在嘗試清理並重啟...")
                 try:
                     cleanup_browser(current)
                 except Exception:
                     pass
+                _DRIVER_ACCOUNT.pop(id(current), None)
                 set_current_driver(None)
 
             log.info("[Extractor] 正在初始化/重啟瀏覽器...")
             try:
-                driver_tuple = get_browser_driver(profile_suffix='_extractor', remote_port=9222)
+                driver_tuple = get_browser_driver(profile_suffix=tmdb_accounts.profile_suffix('_extractor'),
+                                                  remote_port=tmdb_accounts.port(9222))
                 set_current_driver(driver_tuple[0])
+                _DRIVER_ACCOUNT[id(driver_tuple[0])] = tmdb_accounts.current()
                 log.info("[Extractor] 瀏覽器初始化完畢。")
-                return True
             except Exception as e:
                 log.error(f"[Extractor] 瀏覽器初始化失敗: {e}")
                 return False
+            # 【2026-12-04】唔用 API：要登入 TMDB 先睇到編輯頁。
+            # 【2026-12-05】登入失敗 / 登入錯帳號 → tmdb_accounts 令成個程式安全停止（用家要求：被封就停，唔好不停重試登入）
+            if not cur_api():
+                if not tmdb_accounts.login_current(get_current_driver()):
+                    return False
+                log.info(f"[Extractor] 已登入 TMDB（{tmdb_accounts.label()}）。")
+            return True
         return True
 
     try:
         log.info("[Extractor] 初始化提取執行緒...")
         
         # 初始啟動
-        if not uses_api:
-            ensure_driver_valid()
-        else:
+        if not cur_api() and my_index == 0:
+            with (shared_driver_lock if use_shared else contextlib.nullcontext()):
+                ensure_driver_valid()
+        elif cur_api():
             log.info("[Extractor] 使用 API 模式，無需初始化瀏覽器。")
 
         log.info("[Extractor] 初始化完成，將從共享緩存讀取任務資料。")
@@ -966,6 +999,15 @@ def extractor_worker(extract_queue, upload_queue, excel_lock, tmdb_extractor, ap
                 log.info("[Extractor] 收到結束信號，正在將結束信號傳遞給上傳執行緒。")
                 upload_queue.put(None)
                 break
+            if my_index > 0 and not cur_api():
+                # 唔用 API 嘅工作表只由 Extractor 0 做：放返入佇列（先 put 後 task_done，佇列唔會短暫變空）
+                extract_queue.put(task)
+                extract_queue.task_done()
+                time.sleep(1)
+                continue
+            uses_api = cur_api()
+            tmdb_extractor = extract_tmdb_data_api if uses_api else extract_tmdb_data_web
+            api_key = (tmdb_accounts.api_token() or api_key_for_api) if uses_api else None   # 跟目前工作表嘅帳號
 
             # 立即追蹤此任務，防止主執行緒在兩個 queue 都空時重複入隊同一 row
             row_index = task['row_index']
@@ -975,7 +1017,9 @@ def extractor_worker(extract_queue, upload_queue, excel_lock, tmdb_extractor, ap
 
             # 【新增】在處理任務前確保瀏覽器有效 (僅限非 API 模式)
             if not uses_api:
-                if not ensure_driver_valid():
+                with (shared_driver_lock if use_shared else contextlib.nullcontext()):
+                    _driver_ok = ensure_driver_valid()
+                if not _driver_ok:
                     log.error("[Extractor] 無法建立有效的瀏覽器連線，將此任務放回佇列稍後重試。")
                     extract_queue.put({'row_index': row_index})
                     extract_queue.task_done()
@@ -1040,11 +1084,13 @@ def extractor_worker(extract_queue, upload_queue, excel_lock, tmdb_extractor, ap
 
             # 即使在 API 模式下，影片網站 URL (如 viu.com) 也需要瀏覽器
             # 在共享模式下，用 lock 確保同一時間只有一個 thread 使用瀏覽器
-            needs_browser = is_valid_video_url(video_url)
+            # 【2026-12-04】唔用 API 嘅工作表：讀 TMDB 編輯頁都要用瀏覽器
+            needs_browser = is_valid_video_url(video_url) or not uses_api
             lock_ctx = shared_driver_lock if (use_shared and needs_browser) else contextlib.nullcontext()
 
             with lock_ctx:
-                if needs_browser and get_current_driver() is None:
+                if needs_browser and (get_current_driver() is None
+                                      or _DRIVER_ACCOUNT.get(id(get_current_driver())) != tmdb_accounts.current()):
                     log.info(f"[Extractor] 偵測到影片網站 URL，強制初始化瀏覽器: {video_url}")
                     if not ensure_driver_valid(force=True):
                         log.error("[Extractor] 無法為影片網站建立瀏覽器連線，將跳過此任務。")
@@ -1546,6 +1592,7 @@ def uploader_worker(upload_queue, excel_lock, configs, overwrite_titles, overwri
     driver = None
     # 比較用的 API key：不論是否使用 API 模式提取，只要 configs 有設定就可用於比對
     _cmp_api_key = api_key or (configs.get("tmdb_api") if isinstance(configs, dict) else None)
+    # 【2026-12-04】目前工作表唔用 API（utils.USE_TMDB_API = False）→ 上傳前唔做 API 比較（提取時已經同編輯頁現有 zh-HK 比較過）
 
     # 【新增】內部函數：初始化瀏覽器並登入
     def initialize_driver_and_login():
@@ -1557,29 +1604,21 @@ def uploader_worker(upload_queue, excel_lock, configs, overwrite_titles, overwri
                 return None
             try:
                 log.info(f"[Uploader] 正在啟動瀏覽器並登入 (嘗試 {i+1}/{max_retries})...")
-                driver_tuple = get_browser_driver(profile_suffix='_uploader', remote_port=9223)
+                # 【2026-12-05】每個帳號用自己嘅瀏覽器設定檔同 port
+                driver_tuple = get_browser_driver(profile_suffix=tmdb_accounts.profile_suffix('_uploader'),
+                                                  remote_port=tmdb_accounts.port(9223))
                 new_driver = driver_tuple[0]
-                
+
                 # 【新增】在檢查登入狀態前，先確保 TMDB 可訪問 (處理限流/Cookie)
                 ensure_tmdb_accessible(new_driver)
 
-                # 直接對 uploader 瀏覽器做實際 URL 檢查，
-                # 避免被其他執行緒設定的 _tmdb_confirmed_login_status_session 快取誤導
-                new_driver.get("https://www.themoviedb.org/login")
-                time.sleep(2)
-                actually_logged_in = '/u/' in new_driver.current_url
-                if not actually_logged_in:
-                    tmdb_username, tmdb_password = get_tmdb_credentials(configs)
-                    if not (tmdb_username and tmdb_password):
-                        raise RuntimeError("未找到 TMDB 憑證（configs.json tmdb_username / tmdb_password），無法自動登入")
-                    # 【2026-11-17】登入失敗唔再當成功：raise → 關瀏覽器、用 3 次重試再試；全部失敗就唔上傳
-                    if not login(new_driver, tmdb_username, tmdb_password):
-                        raise RuntimeError("TMDB 登入失敗")
-                    log.info("[Uploader] 已完成 TMDB 登入。")
-                else:
-                    log.info("[Uploader] Uploader 瀏覽器已確認登入狀態 (URL 檢查)。")
-                
-                log.info("[Uploader] 瀏覽器啟動並登入成功。")
+                # 【2026-12-05】login_current 會直接睇網址確認（唔用快取）、核對用戶名；
+                # 登入失敗 / 登入錯帳號 → 成個程式安全停止（用家要求：被封就停，唔再重試 3 次登入）
+                if not tmdb_accounts.login_current(new_driver):
+                    cleanup_browser(new_driver)
+                    return None
+                _DRIVER_ACCOUNT[id(new_driver)] = tmdb_accounts.current()
+                log.info(f"[Uploader] 瀏覽器啟動並登入成功（{tmdb_accounts.label()}）。")
                 return new_driver
             except Exception as e:
                 log.error(f"[Uploader] 瀏覽器啟動或登入失敗: {e}")
@@ -1600,6 +1639,10 @@ def uploader_worker(upload_queue, excel_lock, configs, overwrite_titles, overwri
         except Exception:
             is_driver_alive = False
 
+        # 【2026-12-05】瀏覽器屬於另一個帳號（轉咗工作表）→ 閂咗再用目前帳號開
+        if is_driver_alive and _DRIVER_ACCOUNT.get(id(driver)) != tmdb_accounts.current():
+            log.info(f"[Uploader] 轉帳號：閂咗 {_DRIVER_ACCOUNT.get(id(driver))} 嘅瀏覽器，改用 {tmdb_accounts.label()}。")
+            is_driver_alive = False
         if is_driver_alive:
             return True
         # 【2026-11-14】已收到停止信號：唔重開瀏覽器（以前會重試 3 次再開 Edge、下載 driver，拖慢停止約 1 分鐘）
@@ -1674,7 +1717,8 @@ def uploader_worker(upload_queue, excel_lock, configs, overwrite_titles, overwri
                         continue
 
                     upload_skipped = False
-                    if _cmp_api_key:
+                    _cmp_api_key = utils.tmdb_api_token()   # 【2026-12-05】跟目前工作表嘅帳號；唔用 API → 空
+                    if _cmp_api_key and utils.USE_TMDB_API:
                         try:
                             all_identical = compare_and_filter_excel_with_tmdb_api(
                                 details_file, tmdb_url, _cmp_api_key,
@@ -1935,6 +1979,67 @@ def resolve_bulk_sheets(answer, file_path='data/bulk_videos.xlsx'):
     return sheets or [utils.DEFAULT_BULK_SHEET]
 
 
+# 【2026-12-04】每張工作表用唔用 TMDB API：{工作表: True/False}；single 模式 key = None
+_API_BY_SHEET = {}
+# 【2026-12-05】瀏覽器屬於邊個帳號：{id(driver): 帳號代號}（轉工作表轉帳號時用嚟判斷要唔要換瀏覽器）
+_DRIVER_ACCOUNT = {}
+
+
+def resolve_api_sheets(answer, mode, file_path='data/bulk_videos.xlsx'):
+    """啟動問題「是否使用 TMDB API」嘅答案 → {工作表: 用唔用 API}。
+    n / 空白 = 全部唔用；y = 全部用；其他 = 工作表名稱 / 編號（逗號分隔）→ 只有呢啲用（只適用於 bulk 模式）。"""
+    text = str(answer or '').strip()
+    keys = list(utils.BULK_SHEETS) if mode == 'bulk' else [None]
+    if text.lower() in ('', 'n', 'no'):
+        return {k: False for k in keys}
+    if text.lower() in ('y', 'yes'):
+        return {k: True for k in keys}
+    if mode != 'bulk':
+        logging.warning(f"「是否使用 TMDB API」答咗工作表名稱 '{text}'，但 single 模式冇工作表 → 唔用 API。")
+        return {None: False}
+    try:
+        wb = openpyxl.load_workbook(file_path, read_only=True)
+        names = list(wb.sheetnames)
+        wb.close()
+    except Exception as e:
+        logging.warning(f"讀取 {file_path} 工作表清單失敗（{e}），全部工作表唔用 API。")
+        names = []
+    api_sheets = set()
+    for p in [p.strip() for p in re.split(r'[,，;；]', text) if p.strip()]:
+        s = _match_bulk_sheet(p, names) if names else None
+        if s is None:
+            logging.warning(f"「是否使用 TMDB API」：bulk_videos.xlsx 冇工作表 '{p}'，略過。")
+            print(f"警告：「是否使用 TMDB API」：bulk_videos.xlsx 冇工作表 '{p}'，略過。")
+        else:
+            api_sheets.add(s)
+    for s in api_sheets - set(keys):
+        logging.warning(f"「是否使用 TMDB API」揀咗工作表 '{s}'，但今次冇處理呢張工作表。")
+    return {k: k in api_sheets for k in keys}
+
+
+# 【2026-12-05】每張工作表用邊個 TMDB 帳號代號：{工作表: 代號}；single 模式 key = None
+_ACCOUNT_BY_SHEET = {}
+
+
+def _apply_sheet_api_mode(sheet, log, announce=True):
+    """設定目前工作表用唔用 API（utils.USE_TMDB_API）同用邊個 TMDB 帳號（tmdb_accounts.current()）。
+    extractor / uploader 每個任務都會讀；瀏覽器屬於另一個帳號會自動閂咗再開目前帳號嘅。回傳 True = 用 API。"""
+    use = bool(_API_BY_SHEET.get(sheet, False))
+    utils.USE_TMDB_API = use
+    alias = _ACCOUNT_BY_SHEET.get(sheet, tmdb_accounts.DEFAULT)
+    switched = tmdb_accounts.set_current(alias)
+    if '_RUN_OPTIONS' in globals() and isinstance(_RUN_OPTIONS, dict):
+        _RUN_OPTIONS['uses_api'] = use
+        _RUN_OPTIONS['account'] = alias
+    if announce or switched:
+        _who = f"帳號 {tmdb_accounts.label(alias)}"
+        _msg = (f"[工作表] '{sheet}' 用 TMDB API 提取（5 個 extractor），{_who}。" if use else
+                f"[工作表] '{sheet}' 唔用 TMDB API：登入瀏覽器讀編輯頁，只處理標題 / 描述，唔處理演員（1 個 extractor），{_who}。")
+        log.info(_msg)
+        print(_msg)
+    return use
+
+
 def _switch_bulk_sheet(next_sheet, excel_lock, log, file_path='data/bulk_videos.xlsx'):
     """【2026-11】轉去下一張工作表。呼叫時所有任務已完成；先確保 Done 全部寫入（Done 用行號對應工作表），
     再清走 details_{行號}.xlsx 快取，最後重新讀取共享緩存。回傳 False = 中斷。"""
@@ -1951,6 +2056,7 @@ def _switch_bulk_sheet(next_sheet, excel_lock, log, file_path='data/bulk_videos.
                 time.sleep(1)
     with excel_lock:
         utils.BULK_SHEET = next_sheet
+    _apply_sheet_api_mode(next_sheet, log)   # 【2026-12-04】每張工作表可以分開揀用唔用 API
     check_create_bulk_excel(file_path)
     normalize_and_deduplicate_urls(file_path)
     try:
@@ -1965,7 +2071,7 @@ def _switch_bulk_sheet(next_sheet, excel_lock, log, file_path='data/bulk_videos.
 
 def main(mode='single', overwrite_titles='ask', overwrite_descriptions='ask', clear_when_source_empty='n',
          episode_overwrite_titles=None, episode_overwrite_descriptions=None, wiki_name_replace='n',
-         bulk_sheet=None, keep_pending_uploads='n'):
+         bulk_sheet=None, keep_pending_uploads='n', use_api='n', tmdb_account='default'):
     """
     【重構】程式主入口點，負責設置和管理執行緒。
     【修改】更新 single 模式下的邏輯，以處理 extract_and_save_details 新增的回傳值，
@@ -2011,24 +2117,78 @@ def main(mode='single', overwrite_titles='ask', overwrite_descriptions='ask', cl
     # 【2026-11 P2】分集覆蓋選項（None/空 = 沿用劇集設定）
     utils.EPISODE_OVERWRITE_TITLES = episode_overwrite_titles
     utils.EPISODE_OVERWRITE_DESCRIPTIONS = episode_overwrite_descriptions
-    log.info(f"程式運行參數: mode={mode}, 劇集 overwrite_titles={overwrite_titles}, overwrite_descriptions={overwrite_descriptions}, "
+    log.info(f"程式運行參數: mode={mode}, use_api={use_api}, 劇集 overwrite_titles={overwrite_titles}, overwrite_descriptions={overwrite_descriptions}, "
              f"分集 overwrite_titles={utils.episode_overwrite('title', overwrite_titles)}, "
              f"overwrite_descriptions={utils.episode_overwrite('description', overwrite_descriptions)}, "
              f"clear_when_source_empty={'y' if utils.CLEAR_TMDB_WHEN_SOURCE_EMPTY else 'n'}, "
              f"wiki_name_replace={'y' if utils.WIKI_NAME_REPLACES_EXISTING else 'n'}, bulk_sheet={', '.join(utils.BULK_SHEETS)}")
 
     configs = load_configs()
-    tmdb_extractor, api_key, uses_api = get_tmdb_extractor(configs)
-    if tmdb_extractor is None:
-        _msg = ("TMDB API token 無效或者無法驗證（詳情見上面嘅錯誤）。"
-                "請去 TMDB → Settings → API 重新攞 API Read Access Token（v4，以 eyJ 開頭），"
-                "填入 configs.json 嘅 tmdb_api，然後再啟動。程式停止，冇處理任何項目。")
-        log.error(_msg)
-        print(f"\n[錯誤] {_msg}\n")
-        return
+    # 【2026-12-04】預設唔用 API（帳號接連被封，懷疑同 API 有關）：用已登入嘅瀏覽器讀 TMDB 編輯頁，
+    # 只處理標題 / 描述（劇集、季、分集、電影），唔處理演員；只開 1 個 extractor，上傳前亦唔做 API 比較。
+    # 【2026-12-04】use_api 可以係 n / y，或者工作表名稱 / 編號（逗號分隔 = 只有呢啲工作表用 API，方便比較邊種做法會出事）
+    _API_BY_SHEET.clear()
+    _API_BY_SHEET.update(resolve_api_sheets(use_api, mode))
+    any_api, any_web = any(_API_BY_SHEET.values()), not all(_API_BY_SHEET.values())
+    if mode == 'bulk' and any_api and any_web:
+        _desc = ', '.join(f"{s}={'API' if v else '編輯頁'}" for s, v in _API_BY_SHEET.items())
+        log.info(f"每張工作表分開揀：{_desc}")
+        print(f"每張工作表分開揀：{_desc}")
+    if any_web:
+        log.info("唔用 TMDB API 嘅部份：登入瀏覽器讀 TMDB 編輯頁（zh-TW / zh-CN / zh-HK），只處理標題 / 描述，唔處理演員，1 個 extractor。")
+        print("唔用 TMDB API 嘅部份：讀 TMDB 編輯頁，只處理標題 / 描述，唔處理演員。")
+
+    # 【2026-12-05】每張工作表用邊個 TMDB 帳號（configs.json tmdb_sheet_accounts；single 模式用 tmdb_account 參數）
+    _ACCOUNT_BY_SHEET.clear()
+    if mode == 'bulk':
+        for _s in _API_BY_SHEET:
+            _ACCOUNT_BY_SHEET[_s] = tmdb_accounts.account_for_sheet(_s, configs)
+    else:
+        _alias = str(tmdb_account or tmdb_accounts.DEFAULT).strip()
+        _alias = next((a for a in tmdb_accounts.all_aliases(configs) if a.lower() == _alias.lower()), _alias)   # 輸入會變細楷
+        if _alias not in tmdb_accounts.all_aliases(configs):
+            log.warning(f"[帳號] configs.json 冇帳號 '{_alias}'，用 default。")
+            _alias = tmdb_accounts.DEFAULT
+        _ACCOUNT_BY_SHEET[None] = _alias
+    _used_accounts = sorted(set(_ACCOUNT_BY_SHEET.values()))
+    if _used_accounts != [tmdb_accounts.DEFAULT]:
+        _desc = ', '.join(f"{s if s is not None else 'single'}={tmdb_accounts.label(a)}" for s, a in _ACCOUNT_BY_SHEET.items())
+        log.info(f"[帳號] 每張工作表用嘅 TMDB 帳號：{_desc}")
+        print(f"[帳號] 每張工作表用嘅 TMDB 帳號：{_desc}")
+    # 上傳一定要登入 → 用到嘅帳號都要有用戶名 / 密碼
+    for _a in _used_accounts:
+        if not all(tmdb_accounts.credentials(_a, configs)):
+            _where = ("configs.json 嘅 tmdb_username / tmdb_password" if _a == tmdb_accounts.DEFAULT
+                      else f"configs.json 嘅 tmdb_accounts['{_a}'] 嘅 username / password")
+            _msg = f"帳號 {_a} 未填用戶名 / 密碼（{_where}）。程式停止，冇處理任何項目。"
+            log.error(_msg)
+            print(f"\n[錯誤] {_msg}\n")
+            return
+    # 用 API 嘅工作表：佢個帳號嘅 API token 要有效（每個 token 驗證一次）
+    _checked_tokens = {}
+    for _s, _use in _API_BY_SHEET.items():
+        if not _use:
+            continue
+        _a = _ACCOUNT_BY_SHEET.get(_s, tmdb_accounts.DEFAULT)
+        _tok = tmdb_accounts.api_token(_a, configs)
+        if _tok not in _checked_tokens:
+            log.info(f"[帳號] 驗證帳號 {_a} 嘅 TMDB API token: {'****' + _tok[-4:] if _tok else '未提供'}")
+            _checked_tokens[_tok] = bool(_tok) and is_valid_tmdb_api_key(_tok)
+        if not _checked_tokens[_tok]:
+            _where = "configs.json 嘅 tmdb_api" if _a == tmdb_accounts.DEFAULT else f"configs.json 嘅 tmdb_accounts['{_a}']['api']"
+            _msg = (f"工作表 '{_s if _s is not None else 'single'}' 用 API，但帳號 {_a} 嘅 TMDB API token 無效或者未填（{_where}）。"
+                    "請去 TMDB → Settings → API 攞 API Read Access Token（v4，以 eyJ 開頭）填入，或者改為唔用 API。"
+                    "程式停止，冇處理任何項目。")
+            log.error(_msg)
+            print(f"\n[錯誤] {_msg}\n")
+            return
+    api_key = None   # extractor / uploader 每個任務按目前帳號攞 token（tmdb_accounts.api_token）
+    # 目前工作表（single 模式 = 整個運行）用唔用 API、用邊個帳號；轉工作表時 _apply_sheet_api_mode 會更新
+    uses_api = _apply_sheet_api_mode(utils.BULK_SHEET if mode == 'bulk' else None, log, announce=False)
+    tmdb_extractor = extract_tmdb_data_api if uses_api else extract_tmdb_data_web
     # 【2026-11-14】今次啟動選項：提取結果受呢啲影響，下次啟動選項唔同就唔保留上次未上傳嘅項目
     global _RUN_OPTIONS
-    _RUN_OPTIONS = {'uses_api': bool(uses_api), 'overwrite_titles': overwrite_titles, 'overwrite_descriptions': overwrite_descriptions,
+    _RUN_OPTIONS = {'uses_api': bool(uses_api), 'account': tmdb_accounts.current(), 'overwrite_titles': overwrite_titles, 'overwrite_descriptions': overwrite_descriptions,
                     'episode_overwrite_titles': utils.EPISODE_OVERWRITE_TITLES or None,
                     'episode_overwrite_descriptions': utils.EPISODE_OVERWRITE_DESCRIPTIONS or None,
                     'clear_when_source_empty': utils.CLEAR_TMDB_WHEN_SOURCE_EMPTY,
@@ -2069,7 +2229,8 @@ def main(mode='single', overwrite_titles='ask', overwrite_descriptions='ask', cl
                 log.warning(f"[保留未上傳] 讀取上次未上傳記錄失敗，全部重新提取: {e}")
                 kept_upload_tasks = []
         if kept_upload_tasks:
-            _keep = {os.path.normcase(os.path.abspath(t['details_file'])) for t in kept_upload_tasks}
+            _keep = {os.path.normcase(os.path.abspath(p)) for t in kept_upload_tasks
+                     for p in (t['details_file'], edit_snapshot_path(t['details_file']))}   # 連埋編輯頁快照
             for _name in os.listdir(DETAILS_CACHE_DIR):
                 _path = os.path.join(DETAILS_CACHE_DIR, _name)
                 if os.path.isfile(_path) and os.path.normcase(os.path.abspath(_path)) not in _keep and _name != os.path.basename(pending_uploads.MANIFEST_FILE):
@@ -2089,7 +2250,8 @@ def main(mode='single', overwrite_titles='ask', overwrite_descriptions='ask', cl
         # 確保目錄存在
         os.makedirs(DETAILS_CACHE_DIR, exist_ok=True)
 
-        NUM_EXTRACTORS = 5 if uses_api else 1
+        # 【2026-12-04】有任何工作表用 API → 開 5 個；唔用 API 嘅工作表只有 Extractor 0 做（其餘等候）
+        NUM_EXTRACTORS = 5 if any_api else 1
         extract_queue = queue.Queue()  # 所有 threads 共用同一個 queue，誰空閒誰取下一個 job
         upload_queue = queue.Queue()
 
@@ -2099,7 +2261,7 @@ def main(mode='single', overwrite_titles='ask', overwrite_descriptions='ask', cl
 
         # API 模式：所有 extractor 共用同一個瀏覽器實例（避免開啟多個 browser 視窗）
         # 非 API 模式：只有 1 個 extractor，不需要共享（保持原有行為）
-        if uses_api:
+        if any_api:
             shared_ext_driver = [None]
             shared_ext_lock = threading.Lock()
         else:
@@ -2367,7 +2529,9 @@ def main(mode='single', overwrite_titles='ask', overwrite_descriptions='ask', cl
 
             try:
                 log.info("[Single] 正在啟動瀏覽器並登入...")
-                driver_tuple = get_browser_driver(profile_suffix='_single', remote_port=9224)
+                # 【2026-12-05】每個帳號用自己嘅瀏覽器設定檔同 port
+                driver_tuple = get_browser_driver(profile_suffix=tmdb_accounts.profile_suffix('_single'),
+                                                  remote_port=tmdb_accounts.port(9224))
                 driver_session = driver_tuple[0] if driver_tuple else None
             except Exception as e:
                 log.error(f"[Single] 啟動瀏覽器失敗: {e}")
@@ -2378,17 +2542,9 @@ def main(mode='single', overwrite_titles='ask', overwrite_descriptions='ask', cl
                 return False
 
             ensure_tmdb_accessible(driver_session)
-            if not is_tmdb_logged_in(driver_session):
-                creds = get_tmdb_credentials(configs)
-                if creds[0] and creds[1]:
-                    logged_in = login(driver_session, *creds)   # 【2026-11-17】登入失敗唔再當成功
-                    if logged_in:
-                        log.info("[Single] 已完成 TMDB 登入。")
-                    else:
-                        log.error("[Single] TMDB 登入失敗，今次唔上傳。")
-                else:
-                    logged_in = False
-                    log.error("[Single] 未找到 TMDB 憑證，無法自動登入，今次唔上傳。")
+            # 【2026-12-05】直接睇網址確認登入 + 核對用戶名；登入失敗 / 登入錯帳號 → 成個程式安全停止
+            if not tmdb_accounts.login_current(driver_session):
+                logged_in = False
                 if not logged_in:
                     # 關閉未登入嘅瀏覽器，下次上傳會重新開、重新登入（否則下次會當已準備好）
                     try:
@@ -2514,7 +2670,8 @@ def main(mode='single', overwrite_titles='ask', overwrite_descriptions='ask', cl
     log.info("程序已安全結束。")
 
 if __name__ == "__main__":
-    param_overwrite_titles = get_user_input_with_timeout("是否覆蓋劇集標題 (系列/季/電影)？(y/n/ask, 默認 ask): ", timeout=600) or 'ask'
+    param_use_api = get_user_input_with_timeout("是否使用 TMDB API？(y = 全部用 / n = 全部唔用 / 工作表名稱或編號（逗號分隔）= 只有呢啲 bulk 工作表用；默認 n = 唔用 API：用 configs.json 帳號登入瀏覽器讀 TMDB 編輯頁，只處理標題/描述，唔處理演員，1 個 extractor): ", timeout=600) or 'n'
+    param_overwrite_titles =get_user_input_with_timeout("是否覆蓋劇集標題 (系列/季/電影)？(y/n/ask, 默認 ask): ", timeout=600) or 'ask'
     param_overwrite_descriptions = get_user_input_with_timeout("是否覆蓋劇集描述 (系列/季/電影)？(y/n/ask, 默認 ask): ", timeout=600) or 'ask'
     param_ep_overwrite_titles = get_user_input_with_timeout("是否覆蓋分集標題？(y/n/ask, 默認 = 同劇集): ", timeout=600) or None
     param_ep_overwrite_descriptions = get_user_input_with_timeout("是否覆蓋分集描述？(y/n/ask, 默認 = 同劇集): ", timeout=600) or None
@@ -2526,12 +2683,17 @@ if __name__ == "__main__":
     param_bulk_sheet = None
     if current_mode == 'bulk':
         param_bulk_sheet = get_user_input_with_timeout("bulk 模式要處理 bulk_videos.xlsx 邊一張工作表？(名稱或編號；多張用逗號分隔，按次序處理，例如 1, 13；默認 Bulk): ", timeout=600) or None
+    param_tmdb_account = 'default'
+    if current_mode == 'single':
+        param_tmdb_account = get_user_input_with_timeout("single 模式用邊個 TMDB 帳號？(configs.json tmdb_accounts 嘅代號，默認 default = tmdb_username): ", timeout=600) or 'default'
     param_keep_pending = 'n'
     if current_mode == 'bulk' and pending_uploads.count_pending()[0]:
         print(f"上次有 {pending_uploads.count_pending()[0]} 個已提取但未上傳嘅項目。【提醒】請確認上次之後冇改過 bulk_videos.xlsx 嗰啲行。")
         param_keep_pending = get_user_input_with_timeout("是否保留上次已提取但未上傳嘅項目，直接上傳？(y/n, 默認 n = 重新提取): ", timeout=600) or 'n'
     
     main(mode=current_mode, overwrite_titles=param_overwrite_titles, overwrite_descriptions=param_overwrite_descriptions,
+         use_api=param_use_api,
+         tmdb_account=param_tmdb_account,
          clear_when_source_empty=param_clear_when_source_empty,
          wiki_name_replace=param_wiki_name_replace,
          bulk_sheet=param_bulk_sheet,

@@ -13,16 +13,21 @@ _tmdb_confirmed_login_status_session = False
 def load_configs():
     config_path = os.path.join(os.path.dirname(__file__), '../configs.json')
     if os.path.exists(config_path):
-        with open(config_path, 'r') as config_file:
+        # 【2026-12-05】指明 UTF-8（容許 BOM）：Windows 預設 cp950 讀唔到中文（例如 tmdb_sheet_accounts 嘅工作表名）
+        with open(config_path, 'r', encoding='utf-8-sig') as config_file:
             return json.load(config_file)
     return {}
 
 def save_configs(configs):
     config_path = os.path.join(os.path.dirname(__file__), '../configs.json')
-    with open(config_path, 'w') as config_file:
-        json.dump(configs, config_file)
+    with open(config_path, 'w', encoding='utf-8') as config_file:
+        json.dump(configs, config_file, indent=4, ensure_ascii=False)
 
 def get_tmdb_credentials(configs):
+    # 【2026-12-05】目前工作表用緊其他帳號（configs.json tmdb_accounts）→ 用嗰個帳號，唔會問
+    from others import tmdb_accounts
+    if tmdb_accounts.current() != tmdb_accounts.DEFAULT:
+        return tmdb_accounts.credentials(configs=configs)
     if 'tmdb_username' not in configs or 'tmdb_password' not in configs:
         tmdb_username = input("請輸入 TMDB 的 username: ")
         tmdb_password = input("請輸入 TMDB 的 password: ")
@@ -97,6 +102,12 @@ def login(driver, username, password):
         logging.info("導航到登入頁面。")
         time.sleep(2) # 等待頁面載入
         if '/u/' in driver.current_url:   # 已登入會跳去用戶頁
+            # 【2026-12-05】核對係咪預期帳號（同一個瀏覽器設定檔可能登入咗另一個帳號）
+            from others import tmdb_accounts
+            if not tmdb_accounts.user_matches(driver, username):
+                _tmdb_confirmed_login_status_session = False
+                logging.error(f"TMDB 已經登入，但係另一個帳號（{tmdb_accounts.logged_in_user(driver)}），唔係 {username}。")
+                return False
             _tmdb_confirmed_login_status_session = True
             logging.info("TMDB 已經登入。")
             return True

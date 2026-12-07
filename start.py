@@ -227,6 +227,10 @@ def _print_bulk_sheets(file_path=os.path.join('data', 'bulk_videos.xlsx')):
         print(f"  {i}. {n}")
 
 
+USE_API_PROMPT = ("是否使用 TMDB API？(y = 全部用 / n = 全部唔用 / 工作表名稱或編號（逗號分隔）= 只有呢啲 bulk 工作表用；"
+                  "默認 n = 唔用 API：用 configs.json 帳號登入瀏覽器讀 TMDB 編輯頁，只處理標題/描述，唔處理演員，1 個 extractor): ")
+
+
 def get_user_input_with_timeout(prompt, timeout=120, default='ask'):
     """獲取用戶輸入，支援簡寫（已移除超時功能）"""
     user_input = input(prompt)
@@ -298,8 +302,11 @@ def main():
         sys.exit(1)
         
     try:
+        # 【2026-12-04】是否用 TMDB API；監控面板以「是否使用 TMDB API」字眼自動代答（改字眼要同步 monitor_gui.AUTO_ANSWERS）
+        use_api = get_user_input_with_timeout(USE_API_PROMPT, default='n')
+        # n / y / 工作表名稱或編號（由 tmdb_importer.resolve_api_sheets 解讀）
         # 【2026-11 P2】劇集（系列/季/電影）與分集分開設定；監控面板以問題字眼自動代答（改字眼要同步 monitor_gui.AUTO_ANSWERS）
-        overwrite_titles = get_user_input_with_timeout("是否覆蓋劇集標題 (系列/季/電影)？(y/n/ask, 默認 ask): ", default='ask')
+        overwrite_titles =get_user_input_with_timeout("是否覆蓋劇集標題 (系列/季/電影)？(y/n/ask, 默認 ask): ", default='ask')
         overwrite_descriptions = get_user_input_with_timeout("是否覆蓋劇集描述 (系列/季/電影)？(y/n/ask, 默認 ask): ", default='ask')
         episode_overwrite_titles = get_user_input_with_timeout("是否覆蓋分集標題？(y/n/ask, 默認 = 同劇集): ", default='') or None
         episode_overwrite_descriptions = get_user_input_with_timeout("是否覆蓋分集描述？(y/n/ask, 默認 = 同劇集): ", default='') or None
@@ -314,6 +321,13 @@ def main():
             _print_bulk_sheets()
             bulk_sheet = get_user_input_with_timeout("bulk 模式要處理 bulk_videos.xlsx 邊一張工作表？(名稱或編號；多張用逗號分隔，按次序處理，例如 1, 13；默認 Bulk): ", default='') or None
         # 【2026-11-14】上次已提取未上傳嘅項目：有先問；監控面板以「保留上次已提取」字眼自動代答（改字眼要同步 monitor_gui.AUTO_ANSWERS）
+        # 【2026-12-05】single 模式揀 TMDB 帳號（bulk 模式跟 configs.json tmdb_sheet_accounts 按工作表揀）；
+        # 監控面板以「用邊個 TMDB 帳號」字眼自動代答（改字眼要同步 monitor_gui.AUTO_ANSWERS）
+        tmdb_account = 'default'
+        if mode != 'bulk':
+            tmdb_account = get_user_input_with_timeout(
+                "single 模式用邊個 TMDB 帳號？(configs.json tmdb_accounts 嘅代號，默認 default = tmdb_username): ",
+                default='default')
         keep_pending_uploads = 'n'
         if mode == 'bulk':
             keep_pending_uploads = _ask_keep_pending_uploads()
@@ -330,6 +344,8 @@ def main():
         
         print("成功導入 tmdb_importer，開始主程序...")
         tmdb_importer.main(mode=mode, overwrite_titles=overwrite_titles, overwrite_descriptions=overwrite_descriptions,
+                           use_api=use_api,
+                           tmdb_account=tmdb_account,
                            clear_when_source_empty=clear_when_source_empty,
                            wiki_name_replace=wiki_name_replace,
                            bulk_sheet=bulk_sheet,

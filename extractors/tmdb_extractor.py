@@ -2,6 +2,7 @@ import requests
 from bs4 import BeautifulSoup
 import re
 import logging
+import os
 import time
 from importers.tmdb_uploader import extract_tv_show_id, extract_movie_id
 from others.excel_handler import (
@@ -402,3 +403,275 @@ def main(url, driver=None, overwrite_titles="ask", overwrite_descriptions="ask")
     else:
         print("數據已成功保存到 video_detail.xlsx。")
     return all_same_as_zh_hk
+
+
+# ─── 【2026-12-04】登入測試（唔用 API，用 configs.json 嘅 TMDB 帳號睇編輯頁） ───────────
+# 用法（專案根目錄）：python -m extractors.tmdb_extractor test https://www.themoviedb.org/tv/295599
+# 只會登入同打開編輯頁（唔會撳儲存），讀晒劇集 / 季 / 分集嘅 zh-TW、zh-CN、zh-HK 名同簡介，
+# 印摘要並將完整結果存入 data/tmdb_extractor_test/。
+# 用獨立瀏覽器 profile（browser_profile_extractor_test）同 port 9330，唔會同主程式撞。
+
+TMDB_EDIT_LANGUAGES = ('zh-TW', 'zh-CN', 'zh-HK')
+TEST_OUTPUT_DIR = os.path.join('data', 'tmdb_extractor_test')
+# 【2026-12-04】用家要求：每打開一頁 TMDB 編輯頁之前，同上一頁相隔隨機 5–10 秒（讀頁面已用嘅時間會計入）。
+PAGE_DELAY_RANGE_SEC = (5, 10)
+_last_page_time = 0.0
+
+
+def tmdb_login_with_configs(driver, stop_on_failure=False):
+    """用目前帳號（default = configs.json 嘅 tmdb_username / tmdb_password；或者工作表指定嘅 tmdb_accounts）登入，
+    並核對登入咗嘅用戶名。缺少帳號密碼唔會問。stop_on_failure=True（主程式）→ 失敗即成個程式安全停止。"""
+    from others import tmdb_accounts
+    return tmdb_accounts.login_current(driver, stop_on_failure=stop_on_failure)
+
+
+class TmdbEditPageError(Exception):
+    """編輯頁讀取失敗（限流、未登入、頁面結構唔啱）。"""
+
+
+def _wait_page_gap():
+    """同上一次打開 TMDB 頁相隔最少隨機 PAGE_DELAY_RANGE_SEC 秒；等待中撳停止即刻停。"""
+    global _last_page_time
+    import random
+    from others import utils
+    remaining = random.uniform(*PAGE_DELAY_RANGE_SEC) - (time.time() - _last_page_time)
+    if remaining > 0.05:
+        logging.debug(f"[TMDB 編輯頁] 下一頁前等 {remaining:.1f} 秒")
+        utils._limit_wait(remaining)
+    _last_page_time = time.time()
+
+
+def _load_edit_page(driver, url, ready_css, timeout=30, recover=False):
+    """打開編輯頁，等 ready_css 出現，回傳 HTML。
+    recover=False（測試）：限流 / 被踢去登入頁 / 超時 → 即刻 TmdbEditPageError。
+    recover=True（主程式）：限流 → utils.check_wait_and_try_again 等到解除再讀；被登出 → 用 configs.json 帳號重新登入再讀；
+    最多試 3 次，仍然唔得 → TmdbEditPageError。"""
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support.ui import WebDriverWait
+    from others import utils, tmdb_accounts
+    problem = ''
+    for _ in range(3 if recover else 1):
+        if utils._PROGRAM_INTERRUPTED:
+            raise KeyboardInterrupt("程式中斷，停止讀取 TMDB 編輯頁")
+        _wait_page_gap()
+        driver.get(url)
+        tmdb_accounts.record('pages')
+        try:
+            WebDriverWait(driver, timeout).until(
+                lambda d: d.find_elements(By.CSS_SELECTOR, ready_css)
+                or 'Wait and try again' in d.page_source
+                or '/login' in d.current_url)
+        except Exception:
+            problem = f"等 {timeout} 秒都未見到頁面內容（{ready_css}）"
+            continue
+        html = driver.page_source
+        if 'Wait and try again' in html:
+            problem = "TMDB 限流（Wait and try again）"
+            tmdb_accounts.record('rate_limits')
+            if recover:
+                logging.warning(f"[TMDB 編輯頁] {problem}，等解除後再讀: {url}")
+                utils.check_wait_and_try_again(driver)
+            continue
+        if '/login' in driver.current_url:
+            problem = "未登入，被轉去登入頁"
+            if recover:
+                logging.warning(f"[TMDB 編輯頁] {problem}，用 configs.json 帳號重新登入: {url}")
+                if not tmdb_login_with_configs(driver, stop_on_failure=True):
+                    break
+            continue
+        return html
+    raise TmdbEditPageError(f"{problem}: {url}")
+
+
+def _field_value(soup, field_id):
+    el = soup.find(id=field_id)
+    if el is None:
+        return None
+    value = el.get('value', '') if el.name == 'input' else el.get_text()
+    return (value or '').strip()
+
+
+def _first_field(soup, *field_ids):
+    """按次序搵第一個存在嘅欄位（存在但係空都算），全部唔存在 → ''。"""
+    for field_id in field_ids:
+        value = _field_value(soup, field_id)
+        if value is not None:
+            return value
+    return ''
+
+
+def parse_primary_facts(html, language):
+    """劇集 / 季 / 電影 primary_facts 頁：該語言嘅名、簡介、原名、片長。
+    劇集 / 季：{語言}_name；電影：{語言}_translated_title、{語言}_runtime，原名喺 original_title_text。"""
+    soup = BeautifulSoup(html, 'html.parser')
+    prefix = language.replace('-', '_')
+    return {
+        'name': _first_field(soup, f'{prefix}_name', f'{prefix}_translated_title', f'{prefix}_title'),
+        'overview': _first_field(soup, f'{prefix}_overview'),
+        'original_name': _first_field(soup, 'original_name', 'original_title_text', 'original_title'),
+        'runtime': _first_field(soup, f'{prefix}_runtime', 'runtime'),
+    }
+
+
+def parse_episodes_grid(html):
+    """季 episodes 頁嘅表格：{集數: {name, overview, air_date, runtime}}。欄位次序：集數、名、簡介、播出日期、片長。"""
+    soup = BeautifulSoup(html, 'html.parser')
+    episodes = {}
+    for table in soup.find_all('table', class_='k-grid-table'):
+        for tr in table.find_all('tr'):
+            cells = tr.find_all('td')
+            if len(cells) < 5:
+                continue
+            number = cells[0].get_text(strip=True)
+            if not number.isdigit():
+                continue
+            episodes[int(number)] = {
+                'name': cells[1].get_text(strip=True),
+                'overview': cells[2].get_text(strip=True),
+                'air_date': cells[3].get_text(strip=True),
+                'runtime': cells[4].get_text(strip=True),
+            }
+    return episodes
+
+
+def fetch_remote_episodes(driver, tmdb_id, snum, language):
+    """用登入咗嘅 session 讀 /tv/{id}/season/{n}/remote/episodes（全季所有集數，一次過）。
+    回傳 {集數: {name, overview, air_date, runtime}}；讀唔到 → None。"""
+    import json
+    url = f"/tv/{tmdb_id}/season/{snum}/remote/episodes?language={language}&translate=false"
+    try:
+        result = driver.execute_async_script(
+            "var done = arguments[arguments.length - 1];"
+            "fetch(arguments[0], {credentials: 'same-origin', cache: 'no-store', headers: {'Accept': 'application/json'}})"
+            ".then(function (r) { return r.text().then(function (t) { done({status: r.status, body: t}); }); })"
+            ".catch(function (e) { done({status: 0, body: String(e)}); });",
+            url)
+        if not result or result.get('status') != 200:
+            logging.warning(f"[TMDB 編輯頁] 讀 S{snum} {language} 分集資料失敗 (status {result and result.get('status')})，改用分集表格頁。")
+            return None
+        episodes = {}
+        for ep in json.loads(result['body']):
+            n = ep.get('episode_number')
+            if isinstance(n, int):
+                episodes[n] = {'name': (ep.get('name') or '').strip(), 'overview': (ep.get('overview') or '').strip(),
+                               'air_date': (ep.get('air_date') or '')[:10], 'runtime': ep.get('runtime') or ''}
+        logging.info(f"[TMDB 編輯頁] S{snum} {language}: 一次讀到 {len(episodes)} 集")
+        return episodes
+    except Exception as e:
+        logging.warning(f"[TMDB 編輯頁] 讀 S{snum} {language} 分集資料出錯（{e}），改用分集表格頁。")
+        return None
+
+
+def parse_season_numbers(html, tmdb_id):
+    """seasons 頁入面所有 /tv/{id}/season/{n} 連結嘅季數（包括第 0 季特別篇），由細到大。"""
+    # 連結可能有英文後綴（/tv/330613-some-title/season/1），要一齊認
+    numbers = {int(n) for n in re.findall(rf'/tv/{tmdb_id}(?:-[^/"<>\s]*)?/season/(\d+)', html)}
+    return sorted(numbers)
+
+
+def read_tmdb_edit_data(driver, url, languages=TMDB_EDIT_LANGUAGES, recover=False):
+    """登入咗嘅瀏覽器讀 TMDB 編輯頁（唔用 API、唔讀演員）。recover 見 _load_edit_page。回傳：
+    {'media_type', 'tmdb_id', 'languages': {lang: {name, overview, original_name, runtime}},
+     'seasons': {季數: {'languages': {lang: {name, overview}}, 'episodes': {lang: {集數: {...}}}}}}"""
+    media_type = 'tv' if '/tv/' in url else 'movie' if '/movie/' in url else None
+    tmdb_id = extract_tmdb_id(url)
+    if not media_type or not tmdb_id:
+        raise TmdbEditPageError(f"唔係 TMDB 劇集 / 電影網址: {url}")
+    base = f"https://www.themoviedb.org/{media_type}/{tmdb_id}"
+    data = {'media_type': media_type, 'tmdb_id': tmdb_id, 'languages': {}, 'seasons': {}}
+
+    def load(page_url, ready_css):
+        return _load_edit_page(driver, page_url, ready_css, recover=recover)
+
+    season_numbers = []
+    if media_type == 'tv':
+        html = load(f"{base}/edit?active_nav_item=seasons", 'a[href*="/season/"]')
+        season_numbers = parse_season_numbers(html, tmdb_id)
+        logging.info(f"[TMDB 編輯頁] {url} 有 {len(season_numbers)} 季: {season_numbers}")
+
+    for lang in languages:
+        prefix = lang.replace('-', '_')
+        html = load(f"{base}/edit?language={lang}&active_nav_item=primary_facts", f'#{prefix}_overview')
+        data['languages'][lang] = parse_primary_facts(html, lang)
+        for snum in season_numbers:
+            season = data['seasons'].setdefault(snum, {'languages': {}, 'episodes': {}})
+            s_base = f"{base}/season/{snum}/edit?language={lang}"
+            html = load(f"{s_base}&active_nav_item=primary_facts", f'#{prefix}_overview')
+            facts = parse_primary_facts(html, lang)
+            season['languages'][lang] = {'name': facts['name'], 'overview': facts['overview']}
+            # 【2026-12-04】喺季頁直接讀伺服器嘅分集資料（分集表格本身都係由呢度載入），一次攞晒全季所有集數，
+            # 慳返打開分集表格頁；讀唔到先退返用分集表格頁。
+            episodes = fetch_remote_episodes(driver, tmdb_id, snum, lang)
+            if episodes is None:
+                html = load(f"{s_base}&active_nav_item=episodes", 'table.k-grid-table tr.k-master-row, .k-grid-norecords')
+                episodes = parse_episodes_grid(html)
+            season['episodes'][lang] = episodes
+    return data
+
+
+def _short(text, n=30):
+    text = (text or '').replace('\n', ' ')
+    return text if len(text) <= n else text[:n] + '…'
+
+
+def print_edit_data_summary(data):
+    langs = list(data['languages'])
+    print(f"\n===== {data['media_type']}/{data['tmdb_id']}（原名: {next(iter(data['languages'].values()), {}).get('original_name', '')}）=====")
+    for lang in langs:
+        v = data['languages'][lang]
+        print(f"[{lang}] 名: {v['name'] or '（空）'} | 簡介 {len(v['overview'])} 字: {_short(v['overview']) or '（空）'}"
+              + (f" | 片長: {v['runtime']}" if v.get('runtime') else ''))
+    for snum, season in data['seasons'].items():
+        print(f"\n--- 第 {snum} 季 ---")
+        for lang in langs:
+            v = season['languages'].get(lang, {})
+            eps = season['episodes'].get(lang, {})
+            named = sum(1 for e in eps.values() if e['name'] and not re.fullmatch(r'第\s*\d+\s*集', e['name']))
+            described = sum(1 for e in eps.values() if e['overview'])
+            print(f"[{lang}] 季名: {v.get('name') or '（空）'} | 季簡介 {len(v.get('overview', ''))} 字 | "
+                  f"分集 {len(eps)} 集（有非泛用標題 {named}、有簡介 {described}）")
+        counts = {lang: len(season['episodes'].get(lang, {})) for lang in langs}
+        first_lang = langs[0]
+        for enum in sorted(season['episodes'].get(first_lang, {}))[:3]:
+            print(f"  第 {enum} 集:")
+            for lang in langs:
+                e = season['episodes'].get(lang, {}).get(enum, {})
+                print(f"    [{lang}] {e.get('name') or '（空）'} | {_short(e.get('overview')) or '（空）'} | "
+                      f"{e.get('air_date', '')} | {e.get('runtime', '')} 分鐘")
+        if len(set(counts.values())) > 1:
+            print(f"  ⚠ 各語言集數唔同: {counts}")
+
+
+def run_login_test(url):
+    """登入 → 讀晒編輯頁 → 印摘要，完整結果存 data/tmdb_extractor_test/<類型>_<id>.json。"""
+    import json
+    from others.chrome_process import get_browser_driver, cleanup_browser
+    os.makedirs(TEST_OUTPUT_DIR, exist_ok=True)
+    driver = None
+    try:
+        driver, _, _ = get_browser_driver(profile_suffix='_extractor_test', remote_port=9330)
+        if not tmdb_login_with_configs(driver):
+            print("登入失敗，詳情見上面嘅 log。")
+            return False
+        print("登入成功。")
+        t0 = time.time()
+        data = read_tmdb_edit_data(driver, url)
+        print_edit_data_summary(data)
+        out = os.path.join(TEST_OUTPUT_DIR, f"{data['media_type']}_{data['tmdb_id']}.json")
+        with open(out, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        print(f"\n用咗 {time.time() - t0:.0f} 秒。完整結果: {out}")
+        return True
+    except TmdbEditPageError as e:
+        print(f"讀取失敗: {e}")
+        return False
+    finally:
+        cleanup_browser(driver)
+
+
+if __name__ == '__main__':
+    import sys
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+    if len(sys.argv) >= 3 and sys.argv[1] == 'test':
+        sys.exit(0 if run_login_test(sys.argv[2]) else 1)
+    print("用法: python -m extractors.tmdb_extractor test <TMDB 網址>")

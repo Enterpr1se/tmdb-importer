@@ -867,30 +867,16 @@ async def fetch_with_fallback_api(client, semaphore, api_key, endpoint, tmdb_id,
         zh_hk_title, zh_tw_title, zh_cn_title, en_title
     )
 
-async def extract_tv_show_details(client, semaphore, tmdb_id, api_key, url, overwrite_titles_str="ask", overwrite_descriptions_str="ask", bulk_mode=False, row_index=None, file_path='data/video_detail.xlsx'):
-    """
-    提取 TV Show 主體資訊。
-    # 觸發條件：採用直觀比較邏輯，確保標題/簡介內容與 TMDB 原始狀態同步。
-    """
-    context_main = f"TV Show {tmdb_id}"
-    logging.info(f"開始提取 {context_main} 的主體和人員資訊...")
-    base_url_tmdb = "https://api.themoviedb.org/3"
-    endpoint_suffix = f"/tv/{tmdb_id}"
-    
-    api_data = await get_api_data_for_item(client, semaphore, api_key, base_url_tmdb, endpoint_suffix, item_is_person=False, context_for_logging=context_main)
-
-    wiki_hk_name = ""
-    if api_data.get("original_language") in ['en', 'ja', 'ko']:
-        search_targets_for_wiki = {api_data.get("original_language"): api_data.get("original_title_or_name")}
-        if api_data.get("en_title"): search_targets_for_wiki['en'] = api_data.get("en_title")
-        wiki_hk_name = search_wiki_for_hk_name(item_id=tmdb_id, original_name=api_data.get("original_title_or_name"), media_type='tv', year=api_data.get("year"), search_targets_by_lang=search_targets_for_wiki, original_language=api_data.get("original_language"), tmdb_chinese_names={'zh-TW': api_data.get('zh_tw_title'), 'zh-CN': api_data.get('zh_cn_title')})
-    
+# 【2026-12-04】候選值決策抽出嚟做共用函數：API 版同網頁版（tmdb_extractor_web，唔用 API）都用同一套規則。
+# 傳入嘅 data dict 格式同 get_api_data_for_item 一樣（zh_hk_title / zh_tw_title / zh_cn_title / *_desc / en_title / zh_hk_runtime …）。
+def decide_and_save_series(api_data, wiki_hk_name, context_main, file_path):
+    """劇集主體 title / description 決策；需要時寫入 Title sheet。回傳 (excel_title, excel_desc, title_should_write, desc_should_write)。"""
     desc_candidate, desc_should_write, desc_is_identical, desc_was_imperfect = process_translatable_item(
         item_type="description", media_category="video",
         zh_hk_value=api_data.get("zh_hk_desc"), zh_tw_value=api_data.get("zh_tw_desc"), zh_cn_value=api_data.get("zh_cn_desc"),
         context_for_logging=context_main
     )
-    
+
     # 【直觀比較 - Description】直接與 TMDB 原始內容比對
     current_tmdb_desc = api_data.get("zh_hk_desc") or ""
     _current_tmdb_desc_norm = re.sub(r'\n[ \t]+', '\n', current_tmdb_desc.replace('\r\n', '\n').replace('\r', '\n'))
@@ -920,6 +906,148 @@ async def extract_tv_show_details(client, semaphore, tmdb_id, api_key, url, over
         perfect_title_flag = 'n' if title_was_imperfect or title_differs or not is_valid_zh_hk_title(excel_title_to_save, field_type='title') else 'y'
         perfect_desc_flag = 'n' if desc_was_imperfect or desc_differs or not is_valid_zh_hk_title(excel_desc_to_save, field_type='description') else 'y'
         save_series_info_to_excel(excel_title_to_save, excel_desc_to_save, perfect_title_flag, perfect_desc_flag, file_name=file_path)
+    return excel_title_to_save, excel_desc_to_save, title_should_write, desc_should_write
+
+
+def decide_season_row(api_season_data, season_number, context_prefix):
+    """季 title / description 決策。需要寫入 → 回傳 Seasons sheet 嘅一行 tuple；唔使寫 → None。"""
+    desc_candidate, desc_should_write, _, desc_was_imperfect = process_translatable_item(item_type="description", media_category="video", zh_hk_value=api_season_data.get("zh_hk_desc"), zh_tw_value=api_season_data.get("zh_tw_desc"), zh_cn_value=api_season_data.get("zh_cn_desc"), context_for_logging=context_prefix)
+    # 【直觀比較 - Description】
+    current_tmdb_desc = api_season_data.get("zh_hk_desc") or ""
+    _current_tmdb_desc_norm = re.sub(r'\n[ \t]+', '\n', current_tmdb_desc.replace('\r\n', '\n').replace('\r', '\n'))
+    if desc_candidate and desc_candidate != _current_tmdb_desc_norm:
+        desc_should_write = True
+        logging.info(f"{context_prefix} (Description): 簡介內容與 TMDB 原始狀態不一致，觸發強制更新。")
+
+    title_candidate, title_should_write, _, title_was_imperfect = process_translatable_item(item_type="title", media_category="video", zh_hk_value=api_season_data.get("zh_hk_title"), zh_tw_value=api_season_data.get("zh_tw_title"), zh_cn_value=api_season_data.get("zh_cn_title"), en_value=api_season_data.get("en_title"), sibling_desc_is_empty_for_eng_title=(not desc_candidate), context_for_logging=context_prefix)
+    # 【直觀比較 - Title】（只在 process_translatable_item 允許寫入時才生效）
+    _cleaned_candidate = clean_generic_title(title_candidate) if title_candidate else ""
+    current_tmdb_title = api_season_data.get("zh_hk_title") or ""
+    if title_should_write and _cleaned_candidate and _cleaned_candidate != current_tmdb_title:
+        logging.info(f"{context_prefix} (Title): 標題內容與 TMDB 原始狀態不一致，觸發強制更新。")
+    excel_title_to_save = _cleaned_candidate if title_should_write else current_tmdb_title
+
+    if title_should_write or desc_should_write:
+        excel_desc_to_save = desc_candidate if desc_should_write else current_tmdb_desc
+        title_differs = (excel_title_to_save != current_tmdb_title)
+        desc_differs = (excel_desc_to_save != current_tmdb_desc) if excel_desc_to_save else False
+        perfect_name_flag = 'n' if title_was_imperfect or (excel_title_to_save != title_candidate) or title_differs or not is_valid_zh_hk_title(excel_title_to_save, field_type='title') else 'y'
+        perfect_desc_flag = 'n' if desc_was_imperfect or desc_differs or not is_valid_zh_hk_title(excel_desc_to_save, field_type='description') else 'y'
+        return (excel_title_to_save, season_number, excel_desc_to_save, perfect_name_flag, perfect_desc_flag)
+    return None
+
+
+def decide_episode_row(api_ep_data, season_number, episode_number, context_prefix):
+    """分集 title / description / runtime 決策。需要寫入 → 回傳 Episodes sheet 嘅一行 tuple；唔使寫 → None。"""
+    desc_candidate, desc_should_write, _, desc_was_imperfect = process_translatable_item(item_type="description", media_category="video", zh_hk_value=api_ep_data.get("zh_hk_desc"), zh_tw_value=api_ep_data.get("zh_tw_desc"), zh_cn_value=api_ep_data.get("zh_cn_desc"), context_for_logging=context_prefix)
+    # 【直觀比較 - Description】
+    current_tmdb_desc = api_ep_data.get("zh_hk_desc") or ""
+    _current_tmdb_desc_norm = re.sub(r'\n[ \t]+', '\n', current_tmdb_desc.replace('\r\n', '\n').replace('\r', '\n'))
+    if desc_candidate and desc_candidate != _current_tmdb_desc_norm:
+        desc_should_write = True
+        logging.info(f"{context_prefix} (Description): 簡介內容與 TMDB 原始狀態不一致，觸發強制更新。")
+
+    # 【強化 zh-TW fallback 至 zh-HK 目標】如果正常流程沒有產生有效的 description 候選值，
+    # 但 API 有 zh-TW 內容，則強制使用轉換後的 zh-TW 作為寫入 zh-HK slot 的候選值。
+    # 這樣可以確保當 zh-HK 缺失時，zh-TW 內容能被轉換並寫入 Excel 供後續上傳使用。
+    zh_tw_desc_raw = api_ep_data.get("zh_tw_desc") or ""
+    if not desc_candidate and zh_tw_desc_raw and is_chinese(zh_tw_desc_raw):
+        converted = normalize_to_hk(zh_tw_desc_raw, field_type="description")
+        converted = add_spaces_between_en_zh_num(converted)
+        if converted and not is_generic_title(converted):  # 避免寫入無意義內容
+            desc_candidate = converted
+            desc_should_write = True
+            desc_was_imperfect = False
+            logging.info(f"{context_prefix} (Description): 無直接 zh-HK，強制使用轉換後的 zh-TW 內容作為 zh-HK 候選值。")
+
+    # 【修改】已修復此處將 zh_tw_desc 誤傳給 zh_tw_value 的 typo，確保正確獲取 title
+    title_candidate, title_should_write, _, title_was_imperfect = process_translatable_item(item_type="title", media_category="video", zh_hk_value=api_ep_data.get("zh_hk_title"), zh_tw_value=api_ep_data.get("zh_tw_title"), zh_cn_value=api_ep_data.get("zh_cn_title"), en_value=api_ep_data.get("en_title"), sibling_desc_is_empty_for_eng_title=(not desc_candidate), context_for_logging=context_prefix)
+    # 【直觀比較 - Title】（只在 process_translatable_item 允許寫入時才生效）
+    _cleaned_candidate = clean_generic_title(title_candidate) if title_candidate else ""
+    current_tmdb_title = api_ep_data.get("zh_hk_title") or ""
+    if title_should_write and _cleaned_candidate and _cleaned_candidate != current_tmdb_title:
+        logging.info(f"{context_prefix} (Title): 標題內容與 TMDB 原始狀態不一致，觸發強制更新。")
+    # 不需更新時保留現有 TMDB 值，避免 row 因其他欄位被加入 Excel 時 uploader 誤以為空值需清除
+    excel_title_to_save = _cleaned_candidate if title_should_write else current_tmdb_title
+
+    # 【強化 zh-TW fallback 至 zh-HK 目標 - Title】
+    zh_tw_title_raw = api_ep_data.get("zh_tw_title") or ""
+    if not title_candidate and zh_tw_title_raw and is_chinese(zh_tw_title_raw):
+        converted_title = normalize_to_hk(zh_tw_title_raw, field_type="title")
+        converted_title = add_spaces_between_en_zh_num(converted_title)
+        if converted_title and not is_generic_title(converted_title):
+            title_candidate = converted_title
+            title_should_write = True
+            title_was_imperfect = False
+            _cleaned_candidate = clean_generic_title(title_candidate)
+            excel_title_to_save = _cleaned_candidate
+            logging.info(f"{context_prefix} (Title): 無直接 zh-HK，強制使用轉換後的 zh-TW 內容作為 zh-HK 候選值。")
+
+    runtime_candidate, runtime_should_write, _, _ = process_translatable_item(item_type="runtime", media_category="video", zh_hk_value=None, zh_tw_value=None, zh_cn_value=None, current_runtime_for_video=api_ep_data.get("zh_hk_runtime"), zh_hk_runtime_for_video=api_ep_data.get("zh_hk_runtime"), context_for_logging=context_prefix)
+
+    if title_should_write or desc_should_write or runtime_should_write:
+        excel_desc_to_save = desc_candidate if desc_should_write else current_tmdb_desc
+        actual_runtime_for_excel = int(runtime_candidate) if runtime_should_write and runtime_candidate else None
+        title_differs = (excel_title_to_save != current_tmdb_title)
+        desc_differs = (excel_desc_to_save != current_tmdb_desc) if excel_desc_to_save else False
+        perfect_title_flag = 'n' if title_was_imperfect or (excel_title_to_save != title_candidate) or title_differs or not is_valid_zh_hk_title(excel_title_to_save, field_type='title') else 'y'
+        perfect_desc_flag = 'n' if desc_was_imperfect or desc_differs or not is_valid_zh_hk_title(excel_desc_to_save, field_type='description') else 'y'
+        return (season_number, episode_number, actual_runtime_for_excel, excel_title_to_save, excel_desc_to_save, perfect_title_flag, perfect_desc_flag, None)
+    return None
+
+
+def decide_and_save_movie(api_data, wiki_hk_name, context_main, file_path):
+    """電影 title / description / runtime 決策；需要時寫入 Movies sheet。
+    回傳 (excel_title, excel_desc, runtime, title_should_write, desc_should_write, runtime_should_write)。"""
+    desc_candidate, desc_should_write, _, desc_was_imperfect = process_translatable_item(item_type="description", media_category="video", zh_hk_value=api_data.get("zh_hk_desc"), zh_tw_value=api_data.get("zh_tw_desc"), zh_cn_value=api_data.get("zh_cn_desc"), context_for_logging=context_main)
+    # 【直觀比較 - Description】
+    current_tmdb_desc = api_data.get("zh_hk_desc") or ""
+    _current_tmdb_desc_norm = re.sub(r'\n[ \t]+', '\n', current_tmdb_desc.replace('\r\n', '\n').replace('\r', '\n'))
+    if desc_candidate and desc_candidate != _current_tmdb_desc_norm:
+        desc_should_write = True
+        logging.info(f"{context_main} (Description): 簡介不一致，強制寫入。")
+
+    title_candidate, title_should_write, _, title_was_imperfect = process_translatable_item(item_type="title", media_category="video", zh_hk_value=api_data.get("zh_hk_title"), zh_tw_value=api_data.get("zh_tw_title"), zh_cn_value=api_data.get("zh_cn_title"), en_value=wiki_hk_name or api_data.get("en_title"), original_value=api_data.get("original_title_or_name"), sibling_desc_is_empty_for_eng_title=(not desc_candidate), context_for_logging=context_main)
+    # 【直觀比較 - Title】（只在 process_translatable_item 允許寫入時才生效）
+    current_tmdb_title = api_data.get("zh_hk_title") or ""
+    if title_should_write and title_candidate and title_candidate != current_tmdb_title:
+        logging.info(f"{context_main} (Title): 標題不一致，強制寫入。")
+
+    runtime_candidate, runtime_should_write, _, _ = process_translatable_item(item_type="runtime", media_category="video", zh_hk_value=None, zh_tw_value=None, zh_cn_value=None, current_runtime_for_video=api_data.get("zh_hk_runtime"), zh_hk_runtime_for_video=api_data.get("zh_hk_runtime"), context_for_logging=context_main)
+
+    excel_title_to_save = title_candidate if title_should_write else current_tmdb_title
+    excel_desc_to_save = desc_candidate if desc_should_write else current_tmdb_desc
+    final_runtime_to_save = int(runtime_candidate) if runtime_should_write and runtime_candidate else None
+
+    if title_should_write or desc_should_write or runtime_should_write:
+        title_differs = (excel_title_to_save != current_tmdb_title)
+        desc_differs = (excel_desc_to_save != current_tmdb_desc) if excel_desc_to_save else False
+        perfect_title_flag = 'n' if title_was_imperfect or title_differs or not is_valid_zh_hk_title(excel_title_to_save, field_type='title') else 'y'
+        perfect_desc_flag = 'n' if desc_was_imperfect or desc_differs or not is_valid_zh_hk_title(excel_desc_to_save, field_type='description') else 'y'
+        save_movie_info_to_excel(excel_title_to_save, excel_desc_to_save, final_runtime_to_save, perfect_title_flag, perfect_desc_flag, file_name=file_path)
+    return excel_title_to_save, excel_desc_to_save, final_runtime_to_save, title_should_write, desc_should_write, runtime_should_write
+
+
+async def extract_tv_show_details(client, semaphore, tmdb_id, api_key, url, overwrite_titles_str="ask", overwrite_descriptions_str="ask", bulk_mode=False, row_index=None, file_path='data/video_detail.xlsx'):
+    """
+    提取 TV Show 主體資訊。
+    # 觸發條件：採用直觀比較邏輯，確保標題/簡介內容與 TMDB 原始狀態同步。
+    """
+    context_main = f"TV Show {tmdb_id}"
+    logging.info(f"開始提取 {context_main} 的主體和人員資訊...")
+    base_url_tmdb = "https://api.themoviedb.org/3"
+    endpoint_suffix = f"/tv/{tmdb_id}"
+    
+    api_data = await get_api_data_for_item(client, semaphore, api_key, base_url_tmdb, endpoint_suffix, item_is_person=False, context_for_logging=context_main)
+
+    wiki_hk_name = ""
+    if api_data.get("original_language") in ['en', 'ja', 'ko']:
+        search_targets_for_wiki = {api_data.get("original_language"): api_data.get("original_title_or_name")}
+        if api_data.get("en_title"): search_targets_for_wiki['en'] = api_data.get("en_title")
+        wiki_hk_name = search_wiki_for_hk_name(item_id=tmdb_id, original_name=api_data.get("original_title_or_name"), media_type='tv', year=api_data.get("year"), search_targets_by_lang=search_targets_for_wiki, original_language=api_data.get("original_language"), tmdb_chinese_names={'zh-TW': api_data.get('zh_tw_title'), 'zh-CN': api_data.get('zh_cn_title')})
+    
+    excel_title_to_save, excel_desc_to_save, title_should_write, desc_should_write = (
+        decide_and_save_series(api_data, wiki_hk_name, context_main, file_path))
 
     work_title_context_for_people = excel_title_to_save if excel_title_to_save.strip() else (api_data.get("original_title_or_name") or context_main)
     work_desc_context_for_people = excel_desc_to_save if excel_desc_to_save.strip() else api_data.get("en_desc")
@@ -989,29 +1117,9 @@ async def extract_season_details(client, semaphore, tmdb_id, api_key, preferred_
     for (season_number, context_prefix, _), api_season_data in zip(tasks_with_context, task_results):
         if utils._PROGRAM_INTERRUPTED or isinstance(api_season_data, Exception) or not api_season_data: continue
         
-        desc_candidate, desc_should_write, _, desc_was_imperfect = process_translatable_item(item_type="description", media_category="video", zh_hk_value=api_season_data.get("zh_hk_desc"), zh_tw_value=api_season_data.get("zh_tw_desc"), zh_cn_value=api_season_data.get("zh_cn_desc"), context_for_logging=context_prefix)
-        # 【直觀比較 - Description】
-        current_tmdb_desc = api_season_data.get("zh_hk_desc") or ""
-        _current_tmdb_desc_norm = re.sub(r'\n[ \t]+', '\n', current_tmdb_desc.replace('\r\n', '\n').replace('\r', '\n'))
-        if desc_candidate and desc_candidate != _current_tmdb_desc_norm:
-            desc_should_write = True
-            logging.info(f"{context_prefix} (Description): 簡介內容與 TMDB 原始狀態不一致，觸發強制更新。")
-
-        title_candidate, title_should_write, _, title_was_imperfect = process_translatable_item(item_type="title", media_category="video", zh_hk_value=api_season_data.get("zh_hk_title"), zh_tw_value=api_season_data.get("zh_tw_title"), zh_cn_value=api_season_data.get("zh_cn_title"), en_value=api_season_data.get("en_title"), sibling_desc_is_empty_for_eng_title=(not desc_candidate), context_for_logging=context_prefix)
-        # 【直觀比較 - Title】（只在 process_translatable_item 允許寫入時才生效）
-        _cleaned_candidate = clean_generic_title(title_candidate) if title_candidate else ""
-        current_tmdb_title = api_season_data.get("zh_hk_title") or ""
-        if title_should_write and _cleaned_candidate and _cleaned_candidate != current_tmdb_title:
-            logging.info(f"{context_prefix} (Title): 標題內容與 TMDB 原始狀態不一致，觸發強制更新。")
-        excel_title_to_save = _cleaned_candidate if title_should_write else current_tmdb_title
-
-        if title_should_write or desc_should_write:
-            excel_desc_to_save = desc_candidate if desc_should_write else current_tmdb_desc
-            title_differs = (excel_title_to_save != current_tmdb_title)
-            desc_differs = (excel_desc_to_save != current_tmdb_desc) if excel_desc_to_save else False
-            perfect_name_flag = 'n' if title_was_imperfect or (excel_title_to_save != title_candidate) or title_differs or not is_valid_zh_hk_title(excel_title_to_save, field_type='title') else 'y'
-            perfect_desc_flag = 'n' if desc_was_imperfect or desc_differs or not is_valid_zh_hk_title(excel_desc_to_save, field_type='description') else 'y'
-            seasons_to_write_to_excel.append((excel_title_to_save, season_number, excel_desc_to_save, perfect_name_flag, perfect_desc_flag))
+        row = decide_season_row(api_season_data, season_number, context_prefix)
+        if row:
+            seasons_to_write_to_excel.append(row)
 
     return seasons_to_write_to_excel, season_numbers_processed, not bool(seasons_to_write_to_excel)
 
@@ -1062,60 +1170,9 @@ async def extract_episode_details(client, semaphore, tmdb_id, season_number, api
     for (episode_number, context_prefix, _), api_ep_data in zip(tasks_with_context, task_results):
         if utils._PROGRAM_INTERRUPTED or isinstance(api_ep_data, Exception) or not api_ep_data: continue
 
-        desc_candidate, desc_should_write, _, desc_was_imperfect = process_translatable_item(item_type="description", media_category="video", zh_hk_value=api_ep_data.get("zh_hk_desc"), zh_tw_value=api_ep_data.get("zh_tw_desc"), zh_cn_value=api_ep_data.get("zh_cn_desc"), context_for_logging=context_prefix)
-        # 【直觀比較 - Description】
-        current_tmdb_desc = api_ep_data.get("zh_hk_desc") or ""
-        _current_tmdb_desc_norm = re.sub(r'\n[ \t]+', '\n', current_tmdb_desc.replace('\r\n', '\n').replace('\r', '\n'))
-        if desc_candidate and desc_candidate != _current_tmdb_desc_norm:
-            desc_should_write = True
-            logging.info(f"{context_prefix} (Description): 簡介內容與 TMDB 原始狀態不一致，觸發強制更新。")
-
-        # 【強化 zh-TW fallback 至 zh-HK 目標】如果正常流程沒有產生有效的 description 候選值，
-        # 但 API 有 zh-TW 內容，則強制使用轉換後的 zh-TW 作為寫入 zh-HK slot 的候選值。
-        # 這樣可以確保當 zh-HK 缺失時，zh-TW 內容能被轉換並寫入 Excel 供後續上傳使用。
-        zh_tw_desc_raw = api_ep_data.get("zh_tw_desc") or ""
-        if not desc_candidate and zh_tw_desc_raw and is_chinese(zh_tw_desc_raw):
-            converted = normalize_to_hk(zh_tw_desc_raw, field_type="description")
-            converted = add_spaces_between_en_zh_num(converted)
-            if converted and not is_generic_title(converted):  # 避免寫入無意義內容
-                desc_candidate = converted
-                desc_should_write = True
-                desc_was_imperfect = False
-                logging.info(f"{context_prefix} (Description): 無直接 zh-HK，強制使用轉換後的 zh-TW 內容作為 zh-HK 候選值。")
-
-        # 【修改】已修復此處將 zh_tw_desc 誤傳給 zh_tw_value 的 typo，確保正確獲取 title
-        title_candidate, title_should_write, _, title_was_imperfect = process_translatable_item(item_type="title", media_category="video", zh_hk_value=api_ep_data.get("zh_hk_title"), zh_tw_value=api_ep_data.get("zh_tw_title"), zh_cn_value=api_ep_data.get("zh_cn_title"), en_value=api_ep_data.get("en_title"), sibling_desc_is_empty_for_eng_title=(not desc_candidate), context_for_logging=context_prefix)
-        # 【直觀比較 - Title】（只在 process_translatable_item 允許寫入時才生效）
-        _cleaned_candidate = clean_generic_title(title_candidate) if title_candidate else ""
-        current_tmdb_title = api_ep_data.get("zh_hk_title") or ""
-        if title_should_write and _cleaned_candidate and _cleaned_candidate != current_tmdb_title:
-            logging.info(f"{context_prefix} (Title): 標題內容與 TMDB 原始狀態不一致，觸發強制更新。")
-        # 不需更新時保留現有 TMDB 值，避免 row 因其他欄位被加入 Excel 時 uploader 誤以為空值需清除
-        excel_title_to_save = _cleaned_candidate if title_should_write else current_tmdb_title
-
-        # 【強化 zh-TW fallback 至 zh-HK 目標 - Title】
-        zh_tw_title_raw = api_ep_data.get("zh_tw_title") or ""
-        if not title_candidate and zh_tw_title_raw and is_chinese(zh_tw_title_raw):
-            converted_title = normalize_to_hk(zh_tw_title_raw, field_type="title")
-            converted_title = add_spaces_between_en_zh_num(converted_title)
-            if converted_title and not is_generic_title(converted_title):
-                title_candidate = converted_title
-                title_should_write = True
-                title_was_imperfect = False
-                _cleaned_candidate = clean_generic_title(title_candidate)
-                excel_title_to_save = _cleaned_candidate
-                logging.info(f"{context_prefix} (Title): 無直接 zh-HK，強制使用轉換後的 zh-TW 內容作為 zh-HK 候選值。")
-
-        runtime_candidate, runtime_should_write, _, _ = process_translatable_item(item_type="runtime", media_category="video", zh_hk_value=None, zh_tw_value=None, zh_cn_value=None, current_runtime_for_video=api_ep_data.get("zh_hk_runtime"), zh_hk_runtime_for_video=api_ep_data.get("zh_hk_runtime"), context_for_logging=context_prefix)
-
-        if title_should_write or desc_should_write or runtime_should_write:
-            excel_desc_to_save = desc_candidate if desc_should_write else current_tmdb_desc
-            actual_runtime_for_excel = int(runtime_candidate) if runtime_should_write and runtime_candidate else None
-            title_differs = (excel_title_to_save != current_tmdb_title)
-            desc_differs = (excel_desc_to_save != current_tmdb_desc) if excel_desc_to_save else False
-            perfect_title_flag = 'n' if title_was_imperfect or (excel_title_to_save != title_candidate) or title_differs or not is_valid_zh_hk_title(excel_title_to_save, field_type='title') else 'y'
-            perfect_desc_flag = 'n' if desc_was_imperfect or desc_differs or not is_valid_zh_hk_title(excel_desc_to_save, field_type='description') else 'y'
-            episodes_to_write_to_excel.append((season_number, episode_number, actual_runtime_for_excel, excel_title_to_save, excel_desc_to_save, perfect_title_flag, perfect_desc_flag, None))
+        row = decide_episode_row(api_ep_data, season_number, episode_number, context_prefix)
+        if row:
+            episodes_to_write_to_excel.append(row)
 
     return episodes_to_write_to_excel, not bool(episodes_to_write_to_excel)
 
@@ -1137,32 +1194,8 @@ async def extract_movie_details(client, semaphore, tmdb_id, api_key, url, overwr
         if api_data.get("en_title"): search_targets_for_wiki['en'] = api_data.get("en_title")
         wiki_hk_name = search_wiki_for_hk_name(item_id=tmdb_id, original_name=api_data.get("original_title_or_name"), media_type='movie', year=api_data.get("year"), search_targets_by_lang=search_targets_for_wiki, original_language=api_data.get("original_language"), tmdb_chinese_names={'zh-TW': api_data.get('zh_tw_title'), 'zh-CN': api_data.get('zh_cn_title')})
 
-    desc_candidate, desc_should_write, _, desc_was_imperfect = process_translatable_item(item_type="description", media_category="video", zh_hk_value=api_data.get("zh_hk_desc"), zh_tw_value=api_data.get("zh_tw_desc"), zh_cn_value=api_data.get("zh_cn_desc"), context_for_logging=context_main)
-    # 【直觀比較 - Description】
-    current_tmdb_desc = api_data.get("zh_hk_desc") or ""
-    _current_tmdb_desc_norm = re.sub(r'\n[ \t]+', '\n', current_tmdb_desc.replace('\r\n', '\n').replace('\r', '\n'))
-    if desc_candidate and desc_candidate != _current_tmdb_desc_norm:
-        desc_should_write = True
-        logging.info(f"{context_main} (Description): 簡介不一致，強制寫入。")
-
-    title_candidate, title_should_write, _, title_was_imperfect = process_translatable_item(item_type="title", media_category="video", zh_hk_value=api_data.get("zh_hk_title"), zh_tw_value=api_data.get("zh_tw_title"), zh_cn_value=api_data.get("zh_cn_title"), en_value=wiki_hk_name or api_data.get("en_title"), original_value=api_data.get("original_title_or_name"), sibling_desc_is_empty_for_eng_title=(not desc_candidate), context_for_logging=context_main)
-    # 【直觀比較 - Title】（只在 process_translatable_item 允許寫入時才生效）
-    current_tmdb_title = api_data.get("zh_hk_title") or ""
-    if title_should_write and title_candidate and title_candidate != current_tmdb_title:
-        logging.info(f"{context_main} (Title): 標題不一致，強制寫入。")
-
-    runtime_candidate, runtime_should_write, _, _ = process_translatable_item(item_type="runtime", media_category="video", zh_hk_value=None, zh_tw_value=None, zh_cn_value=None, current_runtime_for_video=api_data.get("zh_hk_runtime"), zh_hk_runtime_for_video=api_data.get("zh_hk_runtime"), context_for_logging=context_main)
-
-    excel_title_to_save = title_candidate if title_should_write else current_tmdb_title
-    excel_desc_to_save = desc_candidate if desc_should_write else current_tmdb_desc
-    final_runtime_to_save = int(runtime_candidate) if runtime_should_write and runtime_candidate else None
-
-    if title_should_write or desc_should_write or runtime_should_write:
-        title_differs = (excel_title_to_save != current_tmdb_title)
-        desc_differs = (excel_desc_to_save != current_tmdb_desc) if excel_desc_to_save else False
-        perfect_title_flag = 'n' if title_was_imperfect or title_differs or not is_valid_zh_hk_title(excel_title_to_save, field_type='title') else 'y'
-        perfect_desc_flag = 'n' if desc_was_imperfect or desc_differs or not is_valid_zh_hk_title(excel_desc_to_save, field_type='description') else 'y'
-        save_movie_info_to_excel(excel_title_to_save, excel_desc_to_save, final_runtime_to_save, perfect_title_flag, perfect_desc_flag, file_name=file_path)
+    excel_title_to_save, excel_desc_to_save, final_runtime_to_save, title_should_write, desc_should_write, runtime_should_write = (
+        decide_and_save_movie(api_data, wiki_hk_name, context_main, file_path))
 
     work_title_context_for_people = excel_title_to_save if excel_title_to_save.strip() else (api_data.get("original_title_or_name") or context_main)
     work_desc_context_for_people = excel_desc_to_save if excel_desc_to_save.strip() else api_data.get("en_desc")

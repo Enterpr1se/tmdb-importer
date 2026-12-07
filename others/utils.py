@@ -84,6 +84,25 @@ def wait_if_paused(logger, label, flags=(PAUSE_FLAG,)):
 # 由 start.py 的啟動問題「來源無資料時是否清空 TMDB」設定（tmdb_importer.main 參數 clear_when_source_empty）。
 CLEAR_TMDB_WHEN_SOURCE_EMPTY = False
 
+# 【2026-12-04】是否使用 TMDB API。False = 唔用 API（帳號接連被封，懷疑同 API 有關）：
+#   提取改為登入瀏覽器讀編輯頁；uploader / viu.tv / Netflix 嘅 API 預檢全部唔做（tmdb_api_token() 回傳空字串）。
+# 由 start.py 啟動問題「是否使用 TMDB API」設定（tmdb_importer.main 參數 use_api）；直接 import 嘅工具保持舊行為 = True。
+USE_TMDB_API = True
+
+
+def tmdb_api_token(configs=None):
+    """configs.json 嘅 tmdb_api；唔用 API 模式（USE_TMDB_API = False）一律回傳空字串。"""
+    if not USE_TMDB_API:
+        return ''
+    try:
+        if configs is None:
+            from others.credentials import load_configs
+            configs = load_configs()
+        from others import tmdb_accounts   # 【2026-12-05】跟目前工作表嘅帳號（default = tmdb_api）
+        return tmdb_accounts.api_token(configs=configs)
+    except Exception:
+        return ''
+
 # 【2026-11】維基香港譯名是否取代 TMDB 現有（中文）香港人名。
 #   False（預設）= TMDB 已有中文 zh-HK 人名就保留；維基譯名只用於 TMDB 冇香港人名時。
 #   True        = 維基譯名優先（例如 讓·雷諾 → 尚·連奴）。
@@ -1893,6 +1912,12 @@ def check_wait_and_try_again(driver, current_url=None, video_url=None):
 
             # --- 找到訊息後的處理 ---
             encountered_limit = True # 標記遇到了限流
+            if not real_limit:   # 【2026-12-05】每帳號統計（同一次限流只計一次）
+                try:
+                    from others import tmdb_accounts
+                    tmdb_accounts.record('rate_limits')
+                except Exception:
+                    pass
             real_limit = True
             error_count = 0
 

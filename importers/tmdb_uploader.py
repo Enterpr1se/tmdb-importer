@@ -1,4 +1,5 @@
 import os
+import json
 import shutil
 import tempfile
 import pandas as pd
@@ -20,6 +21,7 @@ from others.credentials import get_tmdb_credentials, is_tmdb_logged_in, login, l
 from others.excel_handler import save_unavailable_video_info_to_excel, save_translation_error_to_excel
 # 【修改】導入整個 utils 模組，以便存取全局中斷標誌
 from others import utils
+from others import tmdb_accounts  # 【2026-12-05】每張工作表用唔同帳號 + 每帳號統計
 from others import person_failures  # 【2026-11-23】演員頁面失敗次數上限
 from others.utils import is_valid_language, is_chinese, is_english, is_valid_zh_hk_title, is_simplified_chinese, check_wait_and_try_again, normalize_to_hk, add_spaces_between_en_zh_num, convert_runtime_to_minutes, compare_with_zh_hk
 from inputimeout import inputimeout, TimeoutOccurred
@@ -96,7 +98,7 @@ def check_and_add_translation(driver, current_url, is_movie=False, video_url=Non
             configs = load_configs()
             username, password = get_tmdb_credentials(configs)
             if username and password:
-                login(driver, username, password)
+                tmdb_accounts.login_current(driver)   # 【2026-12-05】登入失敗 / 登入錯帳號 → 程式安全停止
                 logging.info(f"重新登入完成，重新載入目標頁面: {url_to_load}")
                 driver.get(url_to_load)
                 WebDriverWait(driver, 20).until(EC.presence_of_element_located((By.TAG_NAME, "body")))
@@ -566,7 +568,7 @@ def pre_check(driver, current_url=None, video_url=None):
             configs = load_configs()
             username, password = get_tmdb_credentials(configs)
             if username and password:
-                login(driver, username, password)
+                tmdb_accounts.login_current(driver)   # 【2026-12-05】登入失敗 / 登入錯帳號 → 程式安全停止
                 logging.info(f"重新登入完成，返回原網址: {current_url}")
                 if current_url:
                     driver.get(current_url)
@@ -1126,11 +1128,45 @@ def update_people(driver, tmdb_id, excel_path, media_type='movie', video_url=Non
 # ---------------------------------------------------------------------------
 
 def _load_api_bearer() -> str:
-    """Return the TMDB API JWT bearer token from configs.json."""
+    """Return the TMDB API JWT bearer token from configs.json（唔用 API 模式 → 空字串）。"""
+    return utils.tmdb_api_token()
+
+
+# 【2026-12-04】唔用 API 模式：extractor（tmdb_extractor_web）讀編輯頁時記低 TMDB 現有 zh-HK，
+# 存喺 details 檔旁邊（details_X_zh_hk.json）。uploader 用佢代替 API 預檢，唔使額外開頁。
+def edit_snapshot_path(excel_path: str) -> str:
+    return os.path.splitext(excel_path)[0] + '_zh_hk.json'
+
+
+def _load_edit_snapshot(excel_path: str):
     try:
-        return load_configs().get('tmdb_api', '')
+        with open(edit_snapshot_path(excel_path), encoding='utf-8') as f:
+            return json.load(f)
     except Exception:
-        return ''
+        return None
+
+
+def _snapshot_item(snapshot, *keys) -> dict:
+    """由快照攞一項（劇集 / 季 / 電影）嘅 zh-HK，格式同 _api_fetch_zh_hk 一樣。"""
+    item = snapshot
+    for k in keys:
+        item = (item or {}).get(str(k))
+    item = item or {}
+    name, overview = item.get('name', '') or '', item.get('overview', '') or ''
+    runtime = item.get('runtime')
+    return {'exists': bool(name or overview), 'name': name, 'overview': overview,
+            'runtime': int(runtime) if runtime else None}
+
+
+def _current_zh_hk(base_api_url: str, api_key: str, excel_path: str, *snapshot_keys) -> dict:
+    """TMDB 現有 zh-HK：有 API 用 API；唔用 API 就用 extractor 留低嘅編輯頁快照；兩樣都冇 → 當冇翻譯。"""
+    if api_key:
+        return _api_fetch_zh_hk(base_api_url, api_key)
+    snapshot = _load_edit_snapshot(excel_path)
+    if snapshot:
+        logging.info(f"唔用 API：用編輯頁快照做預檢（{'/'.join(str(k) for k in snapshot_keys)}）。")
+        return _snapshot_item(snapshot, *snapshot_keys)
+    return {'exists': False, 'name': '', 'overview': '', 'runtime': None}
 
 
 def _api_fetch_season_episodes_batch(tmdb_id, season: int, api_key: str) -> dict:
@@ -1476,6 +1512,7 @@ def _fill_and_submit_tmdb_form(
             )
             driver.execute_script("arguments[0].scrollIntoView({block:'center'});", submit)
             driver.execute_script("arguments[0].click();", submit)
+            tmdb_accounts.record('submits')
             logging.info("表單已提交 (tmdb-automation 模式)，等待確認...")
             try:
                 WebDriverWait(driver, 20).until(
@@ -1545,7 +1582,220 @@ def _grid_fill_date(driver, field_id: str, date_str: str) -> bool:
         return False
 
 
+# 【2026-12-04】分集表格儲存後核對：曾經出現 log 寫「grid 已更新」但 TMDB 冇儲存（第 10、11 集）。
+# 而家撳 Update 之後，用同一個登入 session 直接讀 TMDB 伺服器嘅分集資料（表格本身都係由呢度載入），
+# 見到新內容先當成功；唔一致 → 重新載入表格再試一次；仍然唔得 → 報錯，該集當失敗。
+GRID_VERIFY_TIMEOUT_SEC = 20
+GRID_SAVE_ATTEMPTS = 2
+
+
+# 【2026-12-05】TMDB 有時撳咗 Update 都唔肯存（冇限流頁），只係彈一個好快消失嘅訊息。撳 Update 前喺頁面裝監聽：
+# 記低所有非 GET 請求嘅回應（狀態 + 內容）、彈出訊息（toast / notification / role=alert）同 alert()，
+# 撳完之後讀返，寫入 log 同 data/tmdb_refusals.log，方便睇清楚 TMDB 講咩。
+_PAGE_WATCH_JS = r"""
+if (!window.__tmdbWatch) {
+  var W = window.__tmdbWatch = {msgs: []};
+  var push = function (kind, text) {
+    text = String(text || '').replace(/\s+/g, ' ').trim();
+    if (text) W.msgs.push({t: Date.now(), kind: kind, text: text.slice(0, 600)});
+  };
+  var oOpen = XMLHttpRequest.prototype.open, oSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (m, u) { this.__m = m; this.__u = u; return oOpen.apply(this, arguments); };
+  XMLHttpRequest.prototype.send = function () {
+    var x = this;
+    if (String(x.__m || 'GET').toUpperCase() !== 'GET') {
+      x.addEventListener('loadend', function () {
+        push('xhr', x.__m + ' ' + x.__u + ' -> ' + x.status + ' ' + (x.responseText || '').slice(0, 400));
+      });
+    }
+    return oSend.apply(this, arguments);
+  };
+  if (window.fetch) {
+    var oFetch = window.fetch;
+    window.fetch = function (input, init) {
+      var m = (init && init.method) || 'GET', u = (input && input.url) || input;
+      var p = oFetch.apply(this, arguments);
+      if (String(m).toUpperCase() !== 'GET') {
+        p.then(function (r) { r.clone().text().then(function (t) { push('fetch', m + ' ' + u + ' -> ' + r.status + ' ' + t.slice(0, 400)); }); },
+               function (e) { push('fetch', m + ' ' + u + ' -> ERROR ' + e); });
+      }
+      return p;
+    };
+  }
+  var oAlert = window.alert;
+  window.alert = function (msg) { push('alert', msg); };   // 唔彈真 alert（會卡住 Selenium），只記低
+  var re = /toast|notif|alert|flash|growl|snack|message|error|warning/i;
+  new MutationObserver(function (list) {
+    list.forEach(function (mu) {
+      mu.addedNodes.forEach(function (n) {
+        if (n.nodeType !== 1) return;
+        var cls = (n.className && n.className.baseVal !== undefined ? n.className.baseVal : n.className) || '';
+        if (re.test(cls) || re.test(n.id || '') || n.getAttribute('role') === 'alert' ||
+            (n.querySelector && n.querySelector('[role=alert], .k-notification, [class*=toast], [class*=notif]'))) {
+          push('popup', n.innerText || n.textContent);
+        }
+      });
+    });
+  }).observe(document.body, {childList: true, subtree: true});
+}
+window.__tmdbWatch.msgs = [];
+"""
+REFUSAL_LOG = os.path.join('data', 'tmdb_refusals.log')
+# 被拒後冷卻：第 n 次連續被拒等 GRID_REFUSAL_COOLDOWN_SEC[n-1] 秒先重試；儲存成功就重置。
+GRID_REFUSAL_COOLDOWN_SEC = (300, 600, 1200, 1800)
+_consecutive_refusals = 0
+
+
+def _install_page_watch(driver):
+    try:
+        driver.execute_script(_PAGE_WATCH_JS)
+    except Exception as e:
+        logging.debug(f"裝頁面訊息監聽失敗: {e}")
+
+
+def _page_watch_messages(driver) -> list:
+    """讀返撳 Update 之後頁面出現過嘅訊息 / 請求回應（讀完清空）。"""
+    try:
+        msgs = driver.execute_script(
+            "var w = window.__tmdbWatch; if (!w) return []; var m = w.msgs; w.msgs = []; return m;") or []
+        return [f"[{m.get('kind')}] {m.get('text')}" for m in msgs if m.get('text')]
+    except Exception:
+        return []
+
+
+def _record_refusal(driver, ep_num, bad, msgs):
+    try:
+        os.makedirs(os.path.dirname(REFUSAL_LOG), exist_ok=True)
+        with open(REFUSAL_LOG, 'a', encoding='utf-8') as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} 帳號={tmdb_accounts.current()} 第 {ep_num} 集 "
+                    f"{driver.current_url}\n  核對: {'; '.join(bad)}\n")
+            for m in msgs or ['（頁面冇彈出訊息 / 冇記錄到請求回應）']:
+                f.write(f"  {m}\n")
+    except Exception as e:
+        logging.debug(f"寫入 {REFUSAL_LOG} 失敗: {e}")
+
+
+def _norm_grid_text(value) -> str:
+    return re.sub(r'\s+', ' ', str(value or '')).strip()
+
+
+def _grid_server_episode(driver, ep_num: int, language: str):
+    """讀 TMDB 伺服器上該季分集資料（remote/episodes），回傳第 ep_num 集嘅 dict；讀唔到 → None。"""
+    season = _grid_server_season(driver, language, ep_num)
+    return season.get(ep_num) if season else None
+
+
+def _grid_server_season(driver, language: str, ep_num=None):
+    """而家打開緊嘅季頁，TMDB 伺服器上全季分集資料 {集數: dict}；讀唔到 → None。"""
+    tag = f"第 {ep_num} 集核對" if ep_num else "上傳前核對"
+    m = re.search(r'/tv/(\d+)[^/]*/season/(\d+)', driver.current_url or '')   # 網址可能係 /tv/333064-0/...
+    if not m:
+        return None
+    url = f"/tv/{m.group(1)}/season/{m.group(2)}/remote/episodes?language={language}&translate=false"
+    try:
+        result = driver.execute_async_script(
+            "var done = arguments[arguments.length - 1];"
+            "fetch(arguments[0], {credentials: 'same-origin', cache: 'no-store', headers: {'Accept': 'application/json'}})"
+            ".then(function (r) { return r.text().then(function (t) { done({status: r.status, body: t}); }); })"
+            ".catch(function (e) { done({status: 0, body: String(e)}); });",
+            url)
+        if not result or result.get('status') != 200:
+            logging.warning(f"{tag}: 讀取伺服器分集資料失敗 (status {result and result.get('status')})")
+            return None
+        return {ep['episode_number']: ep for ep in json.loads(result['body'])
+                if isinstance(ep.get('episode_number'), int)}
+    except Exception as e:
+        logging.warning(f"{tag}: 讀取伺服器分集資料出錯: {e}")
+    return None
+
+
+def _grid_save_mismatches(server_ep, updates: dict) -> list:
+    """比較伺服器資料同今次要寫嘅內容，回傳唔一致嘅欄位。"""
+    if server_ep is None:
+        return ['（讀唔到伺服器資料）']
+    bad = []
+    if 'title' in updates:
+        want, got = _norm_grid_text(updates['title']), _norm_grid_text(server_ep.get('name'))
+        # 清空標題 → TMDB 會自動填「第 N 集」之類泛用標題
+        if (want and got != want) or (not want and got and not is_generic_title(got)):
+            bad.append(f"title: TMDB='{got[:30]}' 應為='{want[:30]}'")
+    if 'overview' in updates:
+        want, got = _norm_grid_text(updates['overview']), _norm_grid_text(server_ep.get('overview'))
+        if got != want:
+            bad.append(f"overview: TMDB='{got[:30]}' 應為='{want[:30]}'")
+    if 'runtime' in updates and updates['runtime'] not in (None, ''):
+        try:
+            if int(server_ep.get('runtime') or 0) != int(updates['runtime']):
+                bad.append(f"runtime: TMDB={server_ep.get('runtime')} 應為={updates['runtime']}")
+        except (TypeError, ValueError):
+            pass
+    return bad
+
+
+def _verify_grid_saved(driver, ep_num: int, updates: dict, language: str) -> list:
+    """撳 Update 之後等伺服器有新內容（最多 GRID_VERIFY_TIMEOUT_SEC 秒）。回傳最後一次唔一致嘅欄位（空 = 成功）。"""
+    deadline = time.time() + GRID_VERIFY_TIMEOUT_SEC
+    while True:
+        bad = _grid_save_mismatches(_grid_server_episode(driver, ep_num, language), updates)
+        if not bad or time.time() >= deadline or utils._PROGRAM_INTERRUPTED:
+            return bad
+        time.sleep(2)
+
+
+def _reload_season_grid(driver) -> bool:
+    try:
+        driver.refresh()
+        check_wait_and_try_again(driver)
+        WebDriverWait(driver, 20).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, 'tr.k-master-row')))
+        time.sleep(2)
+        return True
+    except Exception as e:
+        logging.warning(f"重新載入分集表格失敗: {e}")
+        return False
+
+
 def _edit_episode_via_grid(driver, ep_num: int, updates: dict, language: str = 'zh-HK') -> bool:
+    """編輯一集並核對 TMDB 伺服器已儲存；唔一致會重新載入表格再試（共 GRID_SAVE_ATTEMPTS 次）。
+    伺服器讀到但內容未變 = TMDB 拒絕儲存 → 記低頁面訊息，冷卻（GRID_REFUSAL_COOLDOWN_SEC，連續被拒逐步加長）先再試。"""
+    global _consecutive_refusals
+    for attempt in range(1, GRID_SAVE_ATTEMPTS + 1):
+        if utils._PROGRAM_INTERRUPTED:
+            return False
+        refused = False
+        if not _edit_episode_via_grid_once(driver, ep_num, updates, language):
+            bad = ['（編輯 / 撳 Update 失敗）']
+        else:
+            bad = _verify_grid_saved(driver, ep_num, updates, language)
+            msgs = _page_watch_messages(driver)
+            if not bad:
+                _consecutive_refusals = 0
+                logging.info(f"第 {ep_num} 集: 已核對 TMDB 伺服器，內容已儲存。")
+                return True
+            refused = bad != ['（讀唔到伺服器資料）']
+            if refused:
+                _consecutive_refusals += 1
+                tmdb_accounts.record('refusals')
+                _record_refusal(driver, ep_num, bad, msgs)
+                logging.warning(f"第 {ep_num} 集: TMDB 拒絕儲存（連續第 {_consecutive_refusals} 次）。頁面訊息: "
+                                f"{' | '.join(msgs) if msgs else '（冇記錄到）'}（詳情: {REFUSAL_LOG}）")
+        if attempt < GRID_SAVE_ATTEMPTS:
+            logging.warning(f"第 {ep_num} 集: 儲存後核對唔一致（{'; '.join(bad)}），重新載入表格再試（第 {attempt + 1}/{GRID_SAVE_ATTEMPTS} 次）。")
+            if refused:
+                cooldown = GRID_REFUSAL_COOLDOWN_SEC[min(_consecutive_refusals, len(GRID_REFUSAL_COOLDOWN_SEC)) - 1]
+                logging.warning(f"[被拒冷卻] 等 {cooldown // 60} 分鐘先再試（期間可以撳暫停 / 停止）。")
+                try:
+                    utils._limit_wait(cooldown)
+                except KeyboardInterrupt:
+                    return False
+            if not _reload_season_grid(driver):
+                break
+        else:
+            logging.error(f"第 {ep_num} 集: 試咗 {GRID_SAVE_ATTEMPTS} 次，TMDB 仍未儲存（{'; '.join(bad)}），當失敗處理。")
+    return False
+
+
+def _edit_episode_via_grid_once(driver, ep_num: int, updates: dict, language: str = 'zh-HK') -> bool:
     """
     Find the row for ep_num in the currently loaded season grid and apply updates.
     Expects the season grid page to already be loaded.
@@ -1663,9 +1913,11 @@ def _edit_episode_via_grid(driver, ep_num: int, updates: dict, language: str = '
 
         # Click the Update/Save button
         utils.wait_before_save(f'第 {ep_num} 集更新')
+        _install_page_watch(driver)
         driver.execute_script("arguments[0].click();", update_btn)
+        tmdb_accounts.record('submits')
         time.sleep(1.5)
-        logging.info(f"S?E{ep_num}: grid 已更新 {list(updates.keys())}。")
+        logging.info(f"S?E{ep_num}: grid 已撳 Update {list(updates.keys())}，核對緊 TMDB 伺服器...")
         return True
     except Exception as e:
         logging.error(f"_edit_episode_via_grid 第 {ep_num} 集失敗: {e}")
@@ -1698,7 +1950,7 @@ def update_series_info(driver, tmdb_id, excel_path, overwrite_titles='ask', over
                     logging.info("系列 title/desc 皆為空：保留 TMDB 現有內容（簡體會轉繁體）。")
 
             # --- Step 1: Pre-check via TMDB API ---
-            zh_hk = _api_fetch_zh_hk(f'https://api.themoviedb.org/3/tv/{tmdb_id}', api_key)
+            zh_hk = _current_zh_hk(f'https://api.themoviedb.org/3/tv/{tmdb_id}', api_key, excel_path, 'series')
             updates = _decide_what_to_update(
                 series_title, series_description, None, None,
                 zh_hk['name'], zh_hk['overview'], None, None,
@@ -1793,8 +2045,9 @@ def update_seasons(driver, tmdb_id, excel_path, overwrite_titles='ask', overwrit
                     continue
 
             # --- Step 1: Pre-check via TMDB API ---
-            zh_hk = _api_fetch_zh_hk(
-                f'https://api.themoviedb.org/3/tv/{tmdb_id}/season/{season_number}', api_key
+            zh_hk = _current_zh_hk(
+                f'https://api.themoviedb.org/3/tv/{tmdb_id}/season/{season_number}', api_key,
+                excel_path, 'seasons', season_number
             )
             updates = _decide_what_to_update(
                 season_name, season_description, None, None,
@@ -1855,7 +2108,7 @@ def update_seasons(driver, tmdb_id, excel_path, overwrite_titles='ask', overwrit
                 logging.warning("最終檢查發現限流，重做最後一個季度。")
                 row = df.loc[indices[-1]]
                 sn = int(row['Season Number'])
-                zh_last = _api_fetch_zh_hk(f'https://api.themoviedb.org/3/tv/{tmdb_id}/season/{sn}', api_key)
+                zh_last = _current_zh_hk(f'https://api.themoviedb.org/3/tv/{tmdb_id}/season/{sn}', api_key, excel_path, 'seasons', sn)
                 last_upd = _decide_what_to_update(
                     _clean_excel_value(row.get('Season Name', '')),
                     _clean_excel_value(row.get('Season Description', '')),
@@ -2119,10 +2372,19 @@ def update_episodes(driver, tmdb_id, excel_path, overwrite_titles='ask', overwri
             if 'Season Number' in df.columns else []
         )
         season_cache: dict[int, dict] = {}
+        ep_inputs: dict[tuple, tuple] = {}   # (季, 集) → Excel 內容，grid 載入後用伺服器現有內容再比較一次
         if api_key:
             for s in sorted(unique_seasons):
                 logging.info(f"API 預檢第 {s} 季 (批量)...")
                 season_cache[s] = _api_fetch_season_episodes_batch(tmdb_id, s, api_key)
+        else:
+            # 【2026-12-04】唔用 API：用 extractor 讀編輯頁時記低嘅分集 zh-HK（格式同 API 批量結果一樣）
+            _snap_eps = (_load_edit_snapshot(excel_path) or {}).get('episodes') or {}
+            for s in sorted(unique_seasons):
+                if str(s) in _snap_eps:
+                    logging.info(f"唔用 API：用編輯頁快照預檢第 {s} 季。")
+                    season_cache[s] = {int(n): {**_snapshot_item(e), 'air_date': e.get('air_date')}
+                                       for n, e in _snap_eps[str(s)].items()}
 
         for _, row in df.iterrows():
             if utils._PROGRAM_INTERRUPTED:
@@ -2170,6 +2432,8 @@ def update_episodes(driver, tmdb_id, excel_path, overwrite_titles='ask', overwri
 
             if updates:
                 grid_updates.setdefault(season, {})[ep_num] = updates
+                ep_inputs[(season, ep_num)] = (ep_title, ep_desc, ep_runtime, ep_air_date,
+                                               perfect_title_flag, perfect_desc_flag)
             else:
                 logging.info(f"S{season}E{ep_num}: 所有欄位與 TMDB 相同，跳過。")
 
@@ -2202,6 +2466,27 @@ def update_episodes(driver, tmdb_id, excel_path, overwrite_titles='ask', overwri
             except Exception:
                 logging.warning(f"第 {season} 季 grid 載入超時，繼續嘗試。")
             time.sleep(2)
+
+            # 【2026-12-05】打開每集之前，用 TMDB 伺服器而家嘅內容再比較一次（快照 / API 可能舊咗或者缺咗），
+            # 一樣嘅集數唔打開、唔寫入。
+            live = _grid_server_season(driver, 'zh-HK')
+            if live is not None:
+                for ep_num in sorted(eps_in_season):
+                    srv = live.get(ep_num)
+                    if srv is None:
+                        continue
+                    t, d, rt, ad, pt, pd_ = ep_inputs[(season, ep_num)]
+                    fresh = _decide_what_to_update(
+                        t, d, rt, ad,
+                        srv.get('name') or '', srv.get('overview') or '',
+                        srv.get('runtime') or None, (srv.get('air_date') or '')[:10] or None,
+                        overwrite_titles, overwrite_descriptions, pt, pd_)
+                    if not fresh:
+                        logging.info(f"S{season}E{ep_num}: TMDB 伺服器現有內容已經一樣，唔使打開，跳過。")
+                        del eps_in_season[ep_num]
+                    elif fresh != eps_in_season[ep_num]:
+                        eps_in_season[ep_num] = fresh
+                logging.info(f"第 {season} 季: 同伺服器核對後，實際要更新 {len(eps_in_season)} 集。")
 
             for ep_num in sorted(eps_in_season.keys()):
                 if utils._PROGRAM_INTERRUPTED:
@@ -2278,7 +2563,7 @@ def update_movie_info(driver, tmdb_id, excel_path, overwrite_titles='ask', overw
 
             # --- Step 1: Pre-check via TMDB API ---
             movie_api_base = f'https://api.themoviedb.org/3/movie/{tmdb_id}'
-            zh_hk = _api_fetch_zh_hk(movie_api_base, api_key)
+            zh_hk = _current_zh_hk(movie_api_base, api_key, excel_path, 'movie')
             # Use zh-HK specific runtime (from /translations), not the base movie runtime.
             # The base movie runtime (e.g. fetched from /movie/{id}) is the global value and
             # may already be set even when the zh-HK override field is empty.

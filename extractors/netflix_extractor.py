@@ -375,7 +375,8 @@ def _fetch_tmdb_seasons(tmdb_url: str) -> list:
         return []
     tmdb_id = m.group(1)
     try:
-        api_key = load_configs().get('tmdb_api', '')
+        from others.utils import tmdb_api_token
+        api_key = tmdb_api_token()   # 唔用 API 模式 → 空字串
         if not api_key:
             return []
         r = _req_nf.get(

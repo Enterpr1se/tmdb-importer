@@ -160,6 +160,16 @@ PENDING_UPLOADS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 RE_SHEET = re.compile(r"\[工作表\] 開始處理工作表 '(.+?)'（第 (\d+)/(\d+) 張）")
 
 
+def list_tmdb_accounts(base):
+    """【2026-12-05】configs.json tmdb_accounts 嘅代號（只讀代號，唔讀密碼）；第一個係 default。"""
+    try:
+        with open(os.path.join(base, 'configs.json'), encoding='utf-8') as f:
+            accounts = json.load(f).get('tmdb_accounts') or {}
+    except Exception:
+        accounts = {}
+    return ['default'] + sorted(str(k) for k, v in accounts.items() if isinstance(v, dict) and k != 'default')
+
+
 def split_sheets(text):
     """「Bulk, Eng」→ ['Bulk', 'Eng']（同主程式一樣用逗號 / 分號分隔）。"""
     return [p.strip() for p in re.split(r'[,，;；]', text or '') if p.strip()]
@@ -391,6 +401,9 @@ MAX_CONSOLE_LINES = 20000
 SAME_AS_SERIES = '同劇集'   # 分集選項：自動代答時送出空白（start.py 默認沿用劇集設定）
 # (設定鍵, 標籤, 可選值, 預設) —— 對應 start.py 啟動時的提問
 RUN_OPTIONS = [
+    # 【2026-12-04】n（預設）= 唔用 API：登入瀏覽器讀 TMDB 編輯頁，只處理標題/描述，唔處理演員，1 個 extractor
+    #   亦可以只揀部份 bulk 工作表用 API（值 = 工作表名稱，逗號分隔），方便比較邊種做法會出事；用「選擇…」對話框揀
+    ('use_api', '使用TMDB API', [], 'n'),
     # 劇集 = 系列/季/電影；分集 = 每一集（「同劇集」= 沿用劇集設定）
     ('overwrite_titles', '覆蓋劇集標題', ['ask', 'y', 'n'], 'ask'),
     ('overwrite_descriptions', '覆蓋劇集描述', ['ask', 'y', 'n'], 'ask'),
@@ -403,15 +416,17 @@ RUN_OPTIONS = [
     # 【2026-11-14】bulk：上次已提取未上傳嘅項目保留直接上傳（只有上次有剩先會問；程式會檢查該行內容同啟動選項冇改）
     ('keep_pending_uploads', '保留上次未上傳', ['n', 'y'], 'n'),
     ('mode', '模式', ['bulk', 'single'], 'bulk'),
+    # 【2026-12-05】single 模式用邊個 TMDB 帳號（configs.json tmdb_accounts 嘅代號；bulk 模式跟 tmdb_sheet_accounts 按工作表揀）
+    ('tmdb_account', 'single 帳號', [], 'default'),
     # bulk 模式處理 bulk_videos.xlsx 邊幾張工作表（逗號分隔，按次序處理；用「選擇…」對話框揀）
     ('bulk_sheet', 'bulk 工作表', [], 'Bulk'),
 ]
 # 提問文字 → 用哪個設定自動回答（start.py 的提問字眼改了要同步更新）
-AUTO_ANSWERS = [('是否覆蓋劇集標題', 'overwrite_titles'), ('是否覆蓋劇集描述', 'overwrite_descriptions'),
+AUTO_ANSWERS = [('是否使用 TMDB API', 'use_api'), ('是否覆蓋劇集標題', 'overwrite_titles'), ('是否覆蓋劇集描述', 'overwrite_descriptions'),
                 ('是否覆蓋分集標題', 'episode_overwrite_titles'), ('是否覆蓋分集描述', 'episode_overwrite_descriptions'),
                 ('來源無資料時是否清空', 'clear_when_source_empty'), ('維基香港譯名取代', 'wiki_name_replace'),
                 ('運行模式', 'mode'), ('處理 bulk_videos.xlsx 邊一張工作表', 'bulk_sheet'),
-                ('保留上次已提取', 'keep_pending_uploads')]
+                ('保留上次已提取', 'keep_pending_uploads'), ('用邊個 TMDB 帳號', 'tmdb_account')]
 SECRET_PROMPT_RE = re.compile(r'password|密碼|驗證碼', re.I)
 # 沒有提問文字但正等待 Enter 的情況（例如「請關閉 Excel 後按 Enter」）
 ENTER_HINT_RE = re.compile(r'按 ?Enter')
@@ -805,6 +820,7 @@ class MonitorApp:
         self.views['ai'] = LogView(self.nb, self, show_src=True, accept=lambda e: '[AI簡轉繁]' in e.text and '個觸發字/詞' not in e.text)
         self.nb.add(self.views['ai'], text='AI 簡轉繁')
         self._build_rejected_tab()
+        self._build_account_stats_tab()
         self.problem_count = 0
         self.nb.bind('<<NotebookTabChanged>>', self._on_tab_changed)
 
@@ -882,6 +898,56 @@ class MonitorApp:
         if sheet != collector.bulk_sheet:
             collector.bulk_sheet = sheet
             collector.force_excel.set()
+
+    def _choose_api_sheets(self):
+        """【2026-12-04】揀用唔用 TMDB API：全部唔用（n）/ 全部用（y）/ 只有剔選嘅 bulk 工作表用。"""
+        current = self.opt_vars['use_api'].get().strip()
+        sheets = split_sheets(self.opt_vars['bulk_sheet'].get()) or ['Bulk']
+        win = tk.Toplevel(self.root)
+        win.title('使用 TMDB API')
+        win.transient(self.root)
+        win.grab_set()
+        body = ttk.Frame(win, padding=10)
+        body.pack(fill='both', expand=True)
+        choice = tk.StringVar(value=current.lower() if current.lower() in ('n', 'y') else 'some')
+        picked = set(split_sheets(current)) if choice.get() == 'some' else set()
+        checks = {}
+
+        def sync():
+            for cb in checks.values():
+                cb.configure(state='normal' if choice.get() == 'some' else 'disabled')
+
+        ttk.Radiobutton(body, text='全部唔用（n）：登入瀏覽器讀編輯頁，只處理標題 / 描述，唔處理演員，1 個 extractor',
+                        variable=choice, value='n', command=sync).pack(anchor='w')
+        ttk.Radiobutton(body, text='全部用（y）：用 API 提取，5 個 extractor',
+                        variable=choice, value='y', command=sync).pack(anchor='w')
+        ttk.Radiobutton(body, text='只有剔選嘅工作表用 API（其餘讀編輯頁）：',
+                        variable=choice, value='some', command=sync).pack(anchor='w', pady=(4, 0))
+        box = ttk.Frame(body, padding=(24, 2, 0, 0))
+        box.pack(anchor='w')
+        for name in sheets:
+            var = tk.BooleanVar(value=name in picked)
+            cb = ttk.Checkbutton(box, text=name, variable=var)
+            cb.var = var
+            cb.pack(anchor='w')
+            checks[name] = cb
+        sync()
+
+        def ok():
+            if choice.get() == 'some':
+                chosen = [n for n, cb in checks.items() if cb.var.get()]
+                value = ', '.join(chosen) if chosen else 'n'
+            else:
+                value = choice.get()
+            self.opt_vars['use_api'].set(value)
+            self._on_option_changed()
+            win.destroy()
+
+        bottom = ttk.Frame(win, padding=(10, 0, 10, 10))
+        bottom.pack(fill='x')
+        ttk.Label(bottom, text='清單跟「bulk 工作表」設定。程式運行中改，要下次啟動先生效。').pack(side='left')
+        ttk.Button(bottom, text='取消', command=win.destroy).pack(side='right')
+        ttk.Button(bottom, text='確定', command=ok).pack(side='right', padx=6)
 
     def _choose_bulk_sheets(self):
         """揀 bulk 模式處理邊幾張工作表同次序（左邊全部工作表，右邊 = 已選，由上至下處理）。"""
@@ -980,6 +1046,14 @@ class MonitorApp:
         for key, label, values, default in RUN_OPTIONS:
             cell = ttk.Frame(opts_frame)
             ttk.Label(cell, text=label).pack(side='left', padx=(0, 3))
+            if key == 'use_api':
+                v = tk.StringVar(value=(saved.get(key) or default).strip() or default)
+                ttk.Entry(cell, textvariable=v, state='readonly', width=14).pack(side='left')
+                ttk.Button(cell, text='選擇…', width=6,
+                           command=self._choose_api_sheets).pack(side='left', padx=(2, 12))
+                self.opt_vars[key] = v
+                opt_cells.append(cell)
+                continue
             if key == 'bulk_sheet':
                 v = tk.StringVar(value=', '.join(split_sheets(saved.get(key))) or default)
                 ttk.Entry(cell, textvariable=v, state='readonly', width=24).pack(side='left')
@@ -988,6 +1062,8 @@ class MonitorApp:
                 self.opt_vars[key] = v
                 opt_cells.append(cell)
                 continue
+            if key == 'tmdb_account':
+                values = list_tmdb_accounts(self.base)
             v = tk.StringVar(value=saved.get(key) if saved.get(key) in values else default)
             cb = ttk.Combobox(cell, textvariable=v, values=values, state='readonly', width=7)
             cb.pack(side='left', padx=(0, 12))
@@ -1090,6 +1166,37 @@ class MonitorApp:
     REJ_COLS = [('count', '句數', 50), ('draft', '實際採用 (OpenCC)', 130), ('ai', 'AI 建議', 130),
                 ('draft_ctx', '採用上下文', 220), ('ai_ctx', 'AI 上下文', 220), ('model', 'Model', 90),
                 ('last', '最近', 140)]
+
+    def _build_account_stats_tab(self):
+        """【2026-12-05】每個 TMDB 帳號每日嘅登入 / 開頁 / 提交 / 限流次數（data/account_stats.json），方便比較邊種做法出事。"""
+        page = ttk.Frame(self.nb)
+        self.nb.add(page, text='帳號統計')
+        ttk.Label(page, padding=(6, 6, 6, 2), foreground='#6b7280', font=self.small_font,
+                  text='每個 TMDB 帳號每日次數（每 30 秒更新）。帳號同工作表嘅對應喺 configs.json 嘅 tmdb_sheet_accounts；'
+                       '登入失敗或者登入錯帳號，程式會安全停止。').pack(anchor='w')
+        cols = ('day', 'account', 'logins', 'login_failures', 'pages', 'submits', 'rate_limits', 'refusals')
+        heads = ('日期', '帳號', '登入', '登入失敗', '開編輯頁', '提交', '限流', '被拒儲存')
+        tree = ttk.Treeview(page, columns=cols, show='headings', height=12)
+        for c, h in zip(cols, heads):
+            tree.heading(c, text=h)
+            tree.column(c, width=150 if c in ('day', 'account') else 90, anchor='w' if c in ('day', 'account') else 'e')
+        tree.pack(fill='both', expand=True, padx=6, pady=6)
+        self.acct_tree = tree
+        self._refresh_account_stats()
+
+    def _refresh_account_stats(self):
+        try:
+            with open(os.path.join(self.base, 'data', 'account_stats.json'), encoding='utf-8') as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+        tree = self.acct_tree
+        tree.delete(*tree.get_children())
+        for day in sorted(data, reverse=True)[:60]:
+            for acc, st in sorted(data[day].items()):
+                tree.insert('', 'end', values=(day, acc) + tuple(st.get(k, 0) for k in
+                            ('logins', 'login_failures', 'pages', 'submits', 'rate_limits', 'refusals')))
+        self.root.after(30000, self._refresh_account_stats)
 
     def _build_rejected_tab(self):
         page = ttk.Frame(self.nb)
@@ -1888,12 +1995,13 @@ class MonitorApp:
                     kw = {'creationflags': subprocess.CREATE_NEW_CONSOLE, 'startupinfo': si}
                 with open(out_path, 'wb') as out:
                     out.write((f'==== {time.strftime("%Y-%m-%d %H:%M:%S")} 由監控面板啟動 start.py '
-                               f'(覆蓋劇集標題={opts["overwrite_titles"]}, 覆蓋劇集描述={opts["overwrite_descriptions"]}, '
+                               f'(使用TMDB API={opts.get("use_api", "n")}, 覆蓋劇集標題={opts["overwrite_titles"]}, 覆蓋劇集描述={opts["overwrite_descriptions"]}, '
                                f'覆蓋分集標題={opts["episode_overwrite_titles"]}, 覆蓋分集描述={opts["episode_overwrite_descriptions"]}, '
                                f'來源無資料時清空TMDB={opts["clear_when_source_empty"]}, '
                                f'維基人名取代現有={opts["wiki_name_replace"]}, '
                                f'模式={opts["mode"]}, bulk 工作表={opts["bulk_sheet"]}, '
-                               f'保留上次未上傳={opts.get("keep_pending_uploads", "n")}) ====\n').encode('utf-8'))
+                               f'保留上次未上傳={opts.get("keep_pending_uploads", "n")}, '
+                               f'single 帳號={opts.get("tmdb_account", "default")}) ====\n').encode('utf-8'))
                     out.flush()
                     self.child = subprocess.Popen([python, '-u', 'start.py'], cwd=self.base, env=env,
                                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, **kw)
